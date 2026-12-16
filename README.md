@@ -116,6 +116,13 @@ More accounts (Gmail, Outlook) with a unified inbox, and auto-update.
 |---|---|---|
 | ![](docs/conversation.png) | ![](docs/dark.png) | ![](docs/compose.png) |
 
+## Releases
+
+Releases are built and published automatically by GitHub Actions (`.github/workflows/release.yml`):
+bump `version` in `src-tauri/tauri.conf.json` (and `src-tauri/Cargo.toml`), push to `main`, and a
+`vX.Y.Z` release with the installer and the portable .exe appears a few minutes later. It can also be
+started by hand from the Actions tab ("Release" › "Run workflow").
+
 ## License
 
 [MIT](LICENSE)
