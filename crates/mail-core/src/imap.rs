@@ -1,0 +1,797 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use anyhow::{Context, Result, anyhow};
+use async_imap::types::{Fetch, Flag, NameAttribute};
+use futures::TryStreamExt;
+use mail_parser::{Address, MessageParser, MimeHeaders};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+
+use crate::account::{Account, IMAP_HOST, IMAP_PORT};
+use crate::model::*;
+
+pub(crate) type Session = async_imap::Session<TlsStream<TcpStream>>;
+
+/// A long-lived IMAP connection that remembers which mailbox is selected,
+/// so repeated actions in the same folder skip the SELECT round trip.
+#[derive(Default)]
+struct Conn {
+    session: Mutex<Option<Session>>,
+    selected: StdMutex<Option<String>>,
+}
+
+const CACHE_SIZE: usize = 300;
+
+/// Parsed messages kept in memory so reopening (or a prefetched message) is instant.
+#[derive(Default)]
+struct BodyCache {
+    map: HashMap<(String, u32), MessageDetail>,
+    order: VecDeque<(String, u32)>,
+}
+
+impl BodyCache {
+    fn get(&self, folder: &str, uid: u32) -> Option<MessageDetail> {
+        self.map.get(&(folder.to_string(), uid)).cloned()
+    }
+    fn contains(&self, folder: &str, uid: u32) -> bool {
+        self.map.contains_key(&(folder.to_string(), uid))
+    }
+    fn put(&mut self, d: MessageDetail) {
+        let key = (d.folder.clone(), d.uid);
+        if self.map.insert(key.clone(), d).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > CACHE_SIZE {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+    fn remove(&mut self, folder: &str, uid: u32) {
+        self.map.remove(&(folder.to_string(), uid));
+    }
+}
+
+/// Two IMAP connections: `fg` answers what the user clicks, `bg` prefetches
+/// message bodies and stores flag changes, so neither waits on the other.
+pub struct ImapClient {
+    account: Account,
+    fg: Conn,
+    bg: Conn,
+    cache: StdMutex<BodyCache>,
+    folders: StdMutex<Option<Vec<Folder>>>,
+}
+
+/// Runs `$body` with a connected session of `$conn`; on failure reconnects once and retries.
+macro_rules! with_session {
+    ($self:ident . $conn:ident, $s:ident, $sel:ident => $body:expr) => {{
+        let conn = &$self.$conn;
+        let mut guard = conn.session.lock().await;
+        let mut attempt = 0;
+        loop {
+            if guard.is_none() {
+                *conn.selected.lock().unwrap() = None;
+                *guard = Some(connect(&$self.account).await?);
+            }
+            let $s = guard.as_mut().unwrap();
+            let $sel = &conn.selected;
+            // A connection that silently died (Wi-Fi dropped, PC woke from sleep) must not hang forever.
+            let result = match tokio::time::timeout(std::time::Duration::from_secs(90), async { $body }).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow!("iCloud didn't answer in time")),
+            };
+            match result {
+                Ok(v) => break Ok(v),
+                Err(e) if attempt == 0 => {
+                    tracing_drop(&e);
+                    *guard = None;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    *guard = None;
+                    break Err(e);
+                }
+            }
+        }
+    }};
+}
+
+/// SELECTs `folder` unless it is already the selected mailbox on this connection.
+async fn select_cached(s: &mut Session, selected: &StdMutex<Option<String>>, folder: &str) -> Result<()> {
+    if selected.lock().unwrap().as_deref() == Some(folder) {
+        return Ok(());
+    }
+    *selected.lock().unwrap() = None;
+    s.select(folder).await?;
+    *selected.lock().unwrap() = Some(folder.to_string());
+    Ok(())
+}
+
+/// Parses a raw RFC 5322 message into what the reader shows.
+/// The attachments shown to the user, in a stable order (index = position in this list).
+fn listed_attachments<'a>(m: &'a mail_parser::Message<'a>) -> impl Iterator<Item = AttachmentData> + 'a {
+    m.attachments()
+        .filter(|a| a.content_id().is_none() || !a.is_binary() || a.attachment_name().is_some())
+        .map(|a| AttachmentData {
+            filename: safe_filename(a.attachment_name().unwrap_or("attachment")),
+            content_type: a
+                .content_type()
+                .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            data: a.contents().to_vec(),
+        })
+}
+
+/// A file name that is safe to save on Windows: no folders, no reserved characters.
+pub fn safe_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut out: String = base
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    out = out.trim().trim_end_matches(['.', ' ']).to_string();
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"];
+    if out.is_empty() || reserved.contains(&stem.as_str()) {
+        out = format!("attachment {out}").trim().to_string();
+    }
+    if out.chars().count() > 150 {
+        out = out.chars().rev().take(150).collect::<Vec<_>>().into_iter().rev().collect();
+    }
+    out
+}
+
+fn detail_from_raw(folder: &str, uid: u32, raw: &[u8]) -> Result<MessageDetail> {
+    let m = MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| anyhow!("Could not parse message"))?;
+    // Only real text/html parts count as HTML; mail-parser can also synthesize
+    // HTML from plain text, which we don't want.
+    let html = m
+        .html_part(0)
+        .filter(|p| p.is_text_html())
+        .and_then(|_| m.body_html(0))
+        .map(|h| sanitize_html(&inline_cid_images(&h, &m)));
+    let attachments = listed_attachments(&m)
+        .map(|a| Attachment {
+            filename: a.filename,
+            content_type: a.content_type,
+            size: a.data.len(),
+        })
+        .collect();
+    Ok(MessageDetail {
+        uid,
+        folder: folder.to_string(),
+        message_id: m.message_id().map(|id| format!("<{id}>")).unwrap_or_default(),
+        from: fmt_addr(m.from()).join(", "),
+        reply_to: fmt_addr(m.reply_to().or(m.from())).join(", "),
+        to: fmt_addr(m.to()),
+        cc: fmt_addr(m.cc()),
+        subject: m.subject().unwrap_or("(no subject)").to_string(),
+        date: m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
+        html,
+        text: m.body_text(0).map(|t| t.into_owned()).unwrap_or_default(),
+        attachments,
+        references: m
+            .references()
+            .as_text_list()
+            .map(|l| l.iter().map(|r| format!("<{r}>")).collect())
+            .unwrap_or_default(),
+    })
+}
+
+fn tracing_drop(e: &anyhow::Error) {
+    eprintln!("IMAP error, reconnecting: {e:#}");
+}
+
+pub(crate) async fn connect(account: &Account) -> Result<Session> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)] // ring provider: no extra C toolchain needed on Windows
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect((IMAP_HOST, IMAP_PORT)))
+        .await
+        .map_err(|_| anyhow!("Could not reach imap.mail.me.com (timed out)"))?
+        .context("Could not reach imap.mail.me.com")?;
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(IMAP_HOST)?, tcp)
+        .await
+        .context("TLS handshake with iCloud failed")?;
+    let mut client = async_imap::Client::new(tls);
+    client
+        .read_response()
+        .await?
+        .ok_or_else(|| anyhow!("iCloud closed the connection before greeting"))?;
+    client
+        .login(&account.email, &account.password)
+        .await
+        .map_err(|(e, _)| anyhow!("Sign-in failed ({e}). Use an app-specific password, not your Apple ID password."))
+}
+
+fn role_of(name: &str, attrs: &[NameAttribute<'_>]) -> &'static str {
+    for a in attrs {
+        match a {
+            NameAttribute::Sent => return "sent",
+            NameAttribute::Drafts => return "drafts",
+            NameAttribute::Trash => return "trash",
+            NameAttribute::Junk => return "junk",
+            NameAttribute::Archive => return "archive",
+            _ => {}
+        }
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "inbox" => "inbox",
+        "sent messages" => "sent",
+        "drafts" => "drafts",
+        "deleted messages" => "trash",
+        "junk" => "junk",
+        "archive" => "archive",
+        "snoozed" => "snoozed",
+        _ => "other",
+    }
+}
+
+fn fmt_addr(a: Option<&Address<'_>>) -> Vec<String> {
+    let Some(a) = a else { return vec![] };
+    a.iter()
+        .map(|x| match (x.name(), x.address()) {
+            (Some(n), Some(e)) => format!("{n} <{e}>"),
+            (None, Some(e)) => e.to_string(),
+            (Some(n), None) => n.to_string(),
+            (None, None) => String::new(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn summary_from(f: &Fetch) -> Option<MessageSummary> {
+    let uid = f.uid?;
+    let header = f.header().unwrap_or_default();
+    let parsed = MessageParser::default().parse_headers(header);
+    let (from, subject, date) = match &parsed {
+        Some(m) => (
+            fmt_addr(m.from()).join(", "),
+            m.subject().unwrap_or("(no subject)").to_string(),
+            m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
+        ),
+        None => (String::new(), "(unreadable)".into(), String::new()),
+    };
+    let ids = |h: &mail_parser::HeaderValue| -> Vec<String> {
+        h.as_text_list().map(|v| v.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
+    };
+    let (message_id, in_reply_to, references, to) = match &parsed {
+        Some(m) => (
+            m.message_id().unwrap_or_default().to_string(),
+            ids(m.in_reply_to()),
+            ids(m.references()),
+            fmt_addr(m.to()).join(", "),
+        ),
+        None => Default::default(),
+    };
+    let flags: Vec<Flag<'_>> = f.flags().collect();
+    Some(MessageSummary {
+        uid,
+        from,
+        subject,
+        date,
+        seen: flags.contains(&Flag::Seen),
+        flagged: flags.contains(&Flag::Flagged),
+        size: f.size.unwrap_or(0),
+        message_id,
+        in_reply_to,
+        references,
+        to,
+    })
+}
+
+/// Quotes text for an IMAP SEARCH: removes line breaks and escapes `"` and `\\`.
+pub fn imap_quote(s: &str) -> String {
+    let clean: String = s.trim().chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    format!("\"{}\"", clean.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Compact IMAP UID set, e.g. `1:3,7,9:10`.
+pub fn uid_set(uids: &[u32]) -> String {
+    let mut v: Vec<u32> = uids.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let start = v[i];
+        let mut end = start;
+        while i + 1 < v.len() && v[i + 1] == end + 1 { i += 1; end = v[i]; }
+        out.push(if start == end { start.to_string() } else { format!("{start}:{end}") });
+        i += 1;
+    }
+    out.join(",")
+}
+
+/// Sanitizes HTML mail: removes scripts, event handlers, forms and embeds,
+/// but keeps the styling (style attributes and <style> blocks) that makes
+/// newsletters and receipts look right. Remote images are NOT removed here;
+/// the UI blocks them with a per-message Content-Security-Policy until the
+/// user allows them.
+/// The <title> (and other head-only text) is dropped, so it does not show up as a stray line above the mail.
+pub fn sanitize_html(html: &str) -> String {
+    let mut b = ammonia::Builder::default();
+    b.url_schemes(["http", "https", "mailto", "data", "tel"].into())
+        .add_tags(["style", "center", "font", "big", "small", "u", "s", "strike", "hr", "span", "div"])
+        .rm_clean_content_tags(["style"])
+        .add_clean_content_tags(["title", "noscript", "template"])
+        .add_generic_attributes([
+            "style", "class", "id", "align", "valign", "bgcolor", "background", "width", "height",
+            "border", "cellpadding", "cellspacing", "color", "face", "size", "dir", "role",
+        ])
+        .add_tag_attributes("img", ["src", "srcset", "alt", "width", "height"])
+        .add_tag_attributes("a", ["href", "name", "target"])
+        .id_prefix(Some("m-"))
+        .strip_comments(true)
+        .link_rel(Some("noopener noreferrer"));
+    b.clean(html).to_string()
+}
+
+/// Replaces `cid:` references with data: URLs taken from the message's inline parts,
+/// so embedded pictures (logos, signatures) show up.
+fn inline_cid_images(html: &str, m: &mail_parser::Message<'_>) -> String {
+    use base64::Engine;
+    let mut out = html.to_string();
+    for part in m.parts.iter() {
+        let Some(cid) = part.content_id() else { continue };
+        if !part.is_binary() {
+            continue;
+        }
+        let cid = cid.trim_matches(|c| c == '<' || c == '>');
+        let needle = format!("cid:{cid}");
+        if !out.contains(&needle) {
+            continue;
+        }
+        let ctype = part
+            .content_type()
+            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let data = base64::engine::general_purpose::STANDARD.encode(part.contents());
+        out = out.replace(&needle, &format!("data:{ctype};base64,{data}"));
+    }
+    out
+}
+
+impl ImapClient {
+    pub fn new(account: Account) -> Self {
+        Self {
+            account,
+            fg: Conn::default(),
+            bg: Conn::default(),
+            cache: StdMutex::new(BodyCache::default()),
+            folders: StdMutex::new(None),
+        }
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    /// Connects and signs in, to validate credentials.
+    pub async fn check_login(&self) -> Result<()> {
+        let mut guard = self.fg.session.lock().await;
+        *guard = Some(connect(&self.account).await?);
+        *self.fg.selected.lock().unwrap() = None;
+        Ok(())
+    }
+
+    pub async fn folders(&self) -> Result<Vec<Folder>> {
+        let list = self.fetch_folders().await?;
+        *self.folders.lock().unwrap() = Some(list.clone());
+        Ok(list)
+    }
+
+    /// The mailbox with a given role (sent, drafts, trash...), from the cached list when possible.
+    async fn folder_for(&self, role: &str, fallback: &str) -> Result<String> {
+        let cached = self.folders.lock().unwrap().clone();
+        let list = match cached {
+            Some(l) => l,
+            None => self.folders().await?,
+        };
+        Ok(list.into_iter().find(|f| f.role == role).map(|f| f.name).unwrap_or_else(|| fallback.into()))
+    }
+
+    async fn fetch_folders(&self) -> Result<Vec<Folder>> {
+        with_session!(self.fg, s, _sel => async {
+            let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
+            let mut out: Vec<Folder> = names
+                .iter()
+                .map(|n| Folder {
+                    name: n.name().to_string(),
+                    role: role_of(n.name(), n.attributes()).to_string(),
+                    selectable: !n.attributes().contains(&NameAttribute::NoSelect),
+                })
+                .collect();
+            let order = |r: &str| ["inbox", "drafts", "sent", "archive", "junk", "trash"]
+                .iter().position(|x| *x == r).unwrap_or(99);
+            out.sort_by(|a, b| order(&a.role).cmp(&order(&b.role)).then(a.name.cmp(&b.name)));
+            Ok::<_, anyhow::Error>(out)
+        }.await)
+    }
+
+    /// Newest-first page of message headers. Page 0 is the most recent.
+    pub async fn list_messages(&self, folder: &str, page: u32, page_size: u32) -> Result<MessagePage> {
+        with_session!(self.fg, s, sel => async {
+            *sel.lock().unwrap() = None;
+            let mb = s.select(folder).await?;
+            *sel.lock().unwrap() = Some(folder.to_string());
+            let total = mb.exists;
+            let mut messages = Vec::new();
+            let end = total.saturating_sub(page * page_size);
+            if end > 0 {
+                let start = end.saturating_sub(page_size).max(1);
+                let fetches: Vec<Fetch> = s
+                    .fetch(format!("{start}:{end}"), "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+                    .await?
+                    .try_collect()
+                    .await?;
+                let mut fetches = fetches;
+                fetches.sort_by(|a, b| b.message.cmp(&a.message));
+                messages = fetches.iter().filter_map(summary_from).collect();
+            }
+            Ok::<_, anyhow::Error>(MessagePage { folder: folder.to_string(), total, page, page_size, messages })
+        }.await)
+    }
+
+    /// Makes sure a mailbox exists (creates it if needed) and returns its name.
+    pub async fn ensure_folder(&self, name: &str) -> Result<String> {
+        let list = self.folders().await?;
+        if let Some(f) = list.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+            return Ok(f.name.clone());
+        }
+        with_session!(self.fg, s, _sel => async {
+            s.create(name).await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)?;
+        let _ = self.folders().await;
+        Ok(name.to_string())
+    }
+
+    /// UIDs in `folder` of the message with this Message-ID.
+    pub async fn find_by_message_id(&self, folder: &str, message_id: &str) -> Result<Vec<u32>> {
+        let id = format!("<{}>", message_id.trim().trim_matches(|c| c == '<' || c == '>'));
+        self.search_uids(folder, &format!("HEADER Message-ID {}", imap_quote(&id))).await
+    }
+
+    /// Newest messages in `folder` from any of these senders.
+    pub async fn from_any(&self, folder: &str, senders: &[String], limit: usize) -> Result<Vec<MessageSummary>> {
+        let list: Vec<String> = senders.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(30).map(|s| format!("FROM {}", imap_quote(s))).collect();
+        let Some(mut query) = list.last().cloned() else { return Ok(Vec::new()) };
+        for t in list.iter().rev().skip(1) {
+            query = format!("OR {t} {query}");
+        }
+        let uids = self.search_uids(folder, &query).await?;
+        self.summaries(folder, uids, limit).await
+    }
+
+    /// Downloads one attachment (by its index in `MessageDetail::attachments`).
+    pub async fn attachment(&self, folder: &str, uid: u32, index: usize) -> Result<AttachmentData> {
+        let raw = self.raw(folder, uid).await?;
+        let m = MessageParser::default().parse(&raw).ok_or_else(|| anyhow!("Could not parse message"))?;
+        listed_attachments(&m).nth(index).ok_or_else(|| anyhow!("Attachment not found"))
+    }
+
+    /// Downloads all attachments of a message.
+    pub async fn attachments(&self, folder: &str, uid: u32) -> Result<Vec<AttachmentData>> {
+        let raw = self.raw(folder, uid).await?;
+        let m = MessageParser::default().parse(&raw).ok_or_else(|| anyhow!("Could not parse message"))?;
+        Ok(listed_attachments(&m).collect())
+    }
+
+    async fn raw(&self, folder: &str, uid: u32) -> Result<Vec<u8>> {
+        with_session!(self.fg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            let fetches: Vec<Fetch> = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;
+            let body = fetches
+                .iter()
+                .find(|f| f.uid == Some(uid))
+                .and_then(|f| f.body())
+                .ok_or_else(|| anyhow!("Message not found"))?;
+            Ok::<_, anyhow::Error>(body.to_vec())
+        }.await)
+    }
+
+    /// Searches a mailbox on the server (sender, recipients, subject and, where
+    /// iCloud allows it, the body). Newest first, at most `limit` results.
+    pub async fn search(&self, folder: &str, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
+        let q = imap_quote(query);
+        if q == "\"\"" { return Ok(Vec::new()); }
+        let full = format!("CHARSET UTF-8 OR OR OR FROM {q} TO {q} SUBJECT {q} BODY {q}");
+        let basic = format!("CHARSET UTF-8 OR OR FROM {q} TO {q} SUBJECT {q}");
+        let uids = match self.search_uids(folder, &full).await {
+            Ok(u) => u,
+            Err(_) => self.search_uids(folder, &basic).await?,
+        };
+        self.summaries(folder, uids, limit).await
+    }
+
+    /// Messages in `folder` that belong to the same conversation as any of `message_ids`
+    /// (they reply to or reference one of them, or are one of them).
+    pub async fn related(&self, folder: &str, message_ids: &[String]) -> Result<Vec<MessageSummary>> {
+        let ids: Vec<&String> = message_ids.iter().filter(|m| !m.is_empty()).take(6).collect();
+        if ids.is_empty() { return Ok(Vec::new()); }
+        let mut terms: Vec<String> = Vec::new();
+        for id in ids {
+            let q = imap_quote(&format!("<{}>", id.trim_matches(|c| c == '<' || c == '>')));
+            terms.push(format!("HEADER Message-ID {q}"));
+            terms.push(format!("HEADER In-Reply-To {q}"));
+            terms.push(format!("HEADER References {q}"));
+        }
+        let mut query = terms.pop().unwrap();
+        while let Some(t) = terms.pop() {
+            query = format!("OR {t} {query}");
+        }
+        let uids = self.search_uids(folder, &query).await?;
+        self.summaries(folder, uids, 50).await
+    }
+
+    /// Headers of the newest `count` messages in a mailbox, fetched on the background
+    /// connection so it never slows down what the user is doing.
+    pub async fn recent(&self, folder: &str, count: usize) -> Result<Vec<MessageSummary>> {
+        let uids = self.search_uids(folder, "ALL").await?;
+        self.summaries(folder, uids, count).await
+    }
+
+    async fn search_uids(&self, folder: &str, query: &str) -> Result<Vec<u32>> {
+        with_session!(self.bg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            let found = s.uid_search(query).await?;
+            Ok::<_, anyhow::Error>(found.into_iter().collect::<Vec<u32>>())
+        }.await)
+    }
+
+    async fn summaries(&self, folder: &str, mut uids: Vec<u32>, limit: usize) -> Result<Vec<MessageSummary>> {
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.truncate(limit);
+        if uids.is_empty() { return Ok(Vec::new()); }
+        let set = uid_set(&uids);
+        with_session!(self.bg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            let fetches: Vec<Fetch> = s
+                .uid_fetch(&set, "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+                .await?
+                .try_collect()
+                .await?;
+            let mut out: Vec<MessageSummary> = fetches.iter().filter_map(summary_from).collect();
+            out.sort_by(|a, b| b.uid.cmp(&a.uid));
+            Ok::<_, anyhow::Error>(out)
+        }.await)
+    }
+
+    /// Downloads and parses a full message (or returns it from the cache).
+    /// Does not change its read state.
+    pub async fn get_message(&self, folder: &str, uid: u32) -> Result<MessageDetail> {
+        if let Some(d) = self.cache.lock().unwrap().get(folder, uid) {
+            return Ok(d);
+        }
+        let raw = with_session!(self.fg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            let fetches: Vec<Fetch> = s.uid_fetch(uid.to_string(), "BODY.PEEK[]").await?.try_collect().await?;
+            let raw = fetches
+                .iter()
+                .find_map(|f| f.body().map(<[u8]>::to_vec))
+                .ok_or_else(|| anyhow!("Message {uid} not found"))?;
+            Ok::<_, anyhow::Error>(raw)
+        }.await)?;
+        let detail = detail_from_raw(folder, uid, &raw)?;
+        self.cache.lock().unwrap().put(detail.clone());
+        Ok(detail)
+    }
+
+    /// Downloads messages the user is likely to open next, on the background
+    /// connection, so opening them is instant. Returns how many were fetched.
+    /// A message body already in the memory cache, if any.
+    pub fn cached_detail(&self, folder: &str, uid: u32) -> Option<MessageDetail> {
+        self.cache.lock().unwrap().get(folder, uid)
+    }
+
+    pub async fn prefetch(&self, folder: &str, uids: &[u32]) -> Result<usize> {
+        let wanted: Vec<u32> = {
+            let cache = self.cache.lock().unwrap();
+            uids.iter().copied().filter(|u| !cache.contains(folder, *u)).take(20).collect()
+        };
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        let set = wanted.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+        let raws: Vec<(u32, Vec<u8>)> = with_session!(self.bg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            let fetches: Vec<Fetch> = s.uid_fetch(&set, "(UID BODY.PEEK[])").await?.try_collect().await?;
+            Ok::<_, anyhow::Error>(
+                fetches.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec()))).collect(),
+            )
+        }.await)?;
+        let n = raws.len();
+        for (uid, raw) in raws {
+            if let Ok(d) = detail_from_raw(folder, uid, &raw) {
+                self.cache.lock().unwrap().put(d);
+            }
+        }
+        Ok(n)
+    }
+
+    pub async fn set_seen(&self, folder: &str, uid: u32, seen: bool) -> Result<()> {
+        self.set_flag(folder, &[uid], "\\Seen", seen).await
+    }
+    /// Add or remove a flag (e.g. `\Seen`, `\Flagged`) on many messages.
+    pub async fn set_flag(&self, folder: &str, uids: &[u32], flag: &str, on: bool) -> Result<()> {
+        if uids.is_empty() { return Ok(()); }
+        let op = format!("{}FLAGS.SILENT ({})", if on { "+" } else { "-" }, flag);
+        let set = uid_set(uids);
+        with_session!(self.bg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            let _: Vec<_> = s.uid_store(&set, &op).await?.try_collect().await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)
+    }
+    pub async fn delete(&self, folder: &str, uid: u32) -> Result<()> {
+        self.delete_many(folder, &[uid]).await
+    }
+    /// Move messages to Trash; inside Trash they are removed for good.
+    pub async fn delete_many(&self, folder: &str, uids: &[u32]) -> Result<()> {
+        let trash = self.folder_for("trash", "Deleted Messages").await?;
+        let dest = if folder == trash { None } else { Some(trash) };
+        self.relocate(folder, uids, dest.as_deref()).await
+    }
+    /// Move messages to another mailbox.
+    pub async fn move_many(&self, folder: &str, uids: &[u32], dest: &str) -> Result<()> {
+        if folder == dest { return Ok(()); }
+        self.relocate(folder, uids, Some(dest)).await
+    }
+    async fn relocate(&self, folder: &str, uids: &[u32], dest: Option<&str>) -> Result<()> {
+        if uids.is_empty() { return Ok(()); }
+        {
+            let mut c = self.cache.lock().unwrap();
+            for u in uids { c.remove(folder, *u); }
+        }
+        let set = uid_set(uids);
+        with_session!(self.fg, s, sel => async {
+            select_cached(s, sel, folder).await?;
+            if let Some(d) = dest {
+                s.uid_copy(&set, d).await?;
+            }
+            let _: Vec<_> = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+            let _: Vec<_> = s.expunge().await?.try_collect().await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)
+    }
+    /// Permanently remove everything in Trash. Returns how many messages were removed.
+    pub async fn empty_trash(&self) -> Result<u32> {
+        let trash = self.folder_for("trash", "Deleted Messages").await?;
+        with_session!(self.fg, s, sel => async {
+            *sel.lock().unwrap() = None;
+            let mb = s.select(&trash).await?;
+            *sel.lock().unwrap() = Some(trash.clone());
+            if mb.exists == 0 { return Ok::<_, anyhow::Error>(0); }
+            let _: Vec<_> = s.store("1:*", "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+            let _: Vec<_> = s.expunge().await?.try_collect().await?;
+            Ok::<_, anyhow::Error>(mb.exists)
+        }.await)
+    }
+    pub async fn save_to_sent(&self, raw: &[u8]) -> Result<String> {
+        let sent = self.folder_for("sent", "Sent Messages").await?;
+        with_session!(self.bg, s, _sel => async {
+            s.append(&sent, Some("(\\Seen)"), None, raw).await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)?;
+        Ok(sent)
+    }
+
+    async fn drafts_folder(&self) -> Result<String> {
+        self.folder_for("drafts", "Drafts").await
+    }
+
+    /// Removes every copy of a draft (matched by its Message-ID) from Drafts.
+    pub async fn delete_draft(&self, draft_id: &str) -> Result<()> {
+        let drafts = self.drafts_folder().await?;
+        let id = draft_id.replace('"', "");
+        with_session!(self.bg, s, sel => async {
+            select_cached(s, sel, &drafts).await?;
+            let uids = s.uid_search(format!("HEADER Message-ID \"{id}\"")).await?;
+            if !uids.is_empty() {
+                let set = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+                let _: Vec<_> = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+                let _: Vec<_> = s.expunge().await?.try_collect().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await)
+    }
+
+    /// Saves a draft to the Drafts mailbox, replacing the previous copy with the same id.
+    pub async fn save_draft(&self, raw: &[u8], draft_id: &str) -> Result<()> {
+        self.delete_draft(draft_id).await?;
+        let drafts = self.drafts_folder().await?;
+        with_session!(self.bg, s, _sel => async {
+            s.append(&drafts, Some("(\\Seen \\Draft)"), None, raw).await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)
+    }
+
+    pub async fn logout(&self) {
+        for conn in [&self.fg, &self.bg] {
+            if let Some(mut s) = conn.session.lock().await.take() {
+                let _ = s.logout().await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizer_strips_scripts_but_keeps_styling() {
+        let out = sanitize_html(r#"<style>p{color:red}</style><p onclick="x()" style="font-size:20px">Hi</p><script>alert(1)</script><iframe src="https://x"></iframe><img src="data:image/png;base64,AA==">"#);
+        assert!(!out.contains("<script"));
+        assert!(!out.contains("onclick"));
+        assert!(!out.contains("iframe"));
+        assert!(out.contains("<style>p{color:red}</style>"), "{out}");
+        assert!(out.contains("font-size:20px"));
+        assert!(out.contains("data:image/png"));
+    }
+
+    #[test]
+    fn folder_roles_fall_back_to_icloud_names() {
+        assert_eq!(role_of("Sent Messages", &[]), "sent");
+        assert_eq!(role_of("Deleted Messages", &[]), "trash");
+        assert_eq!(role_of("INBOX", &[]), "inbox");
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use mail_parser::MessageParser;
+
+    #[test]
+    fn html_only_mail_is_treated_as_html() {
+        let raw = b"From: a@b.c\r\nSubject: x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p style=\"color:blue\">Hello</p>";
+        let m = MessageParser::default().parse(&raw[..]).unwrap();
+        assert!(m.html_part(0).unwrap().is_text_html());
+    }
+
+    #[test]
+    fn plain_text_mail_is_not_html() {
+        let raw = b"From: a@b.c\r\nSubject: x\r\nContent-Type: text/plain\r\n\r\nHello";
+        let m = MessageParser::default().parse(&raw[..]).unwrap();
+        assert!(!m.html_part(0).map(|p| p.is_text_html()).unwrap_or(false));
+    }
+
+    #[test]
+    fn uid_set_compacts_ranges() {
+        assert_eq!(super::uid_set(&[9, 1, 2, 3, 7, 10, 3]), "1:3,7,9:10");
+        assert_eq!(super::uid_set(&[5]), "5");
+    }
+
+    #[test]
+    fn title_is_not_shown_in_body() {
+        let html = "<html><head><title>Welcome!</title><style>p{color:red}</style></head><body><p>Hi</p></body></html>";
+        let out = super::sanitize_html(html);
+        assert!(!out.contains("Welcome!"), "{out}");
+        assert!(out.contains("color:red") && out.contains("Hi"), "{out}");
+    }
+
+    #[test]
+    fn quotes_search_text() {
+        assert_eq!(super::imap_quote(" a\"b\\c\r\n "), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn filenames_are_safe() {
+        assert_eq!(super::safe_filename("..\\..\\evil/inv:oice?.pdf"), "inv_oice_.pdf");
+        assert_eq!(super::safe_filename("CON.txt"), "attachment CON.txt");
+        assert_eq!(super::safe_filename("  "), "attachment");
+    }
+}

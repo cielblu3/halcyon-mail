@@ -1,0 +1,2697 @@
+"use strict";
+
+const invoke = window.__TAURI__.core.invoke;
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  account: null,
+  folders: [],
+  folder: "INBOX",
+  pages: new Map(),   // folder -> { total, page, messages[] }  (kept so switching folders is instant)
+  details: new Map(), // `${folder}:${uid}` -> MessageDetail
+  selected: null,     // uid (the focused message; also the cursor for keyboard moves)
+  multi: new Set(),   // every selected uid (contains `selected` when one message is selected)
+  anchor: null,       // where a Shift+click range starts
+  rows: [],           // what the list shows: [{ uid, members[] }] (one row per conversation when grouping)
+  rowOf: new Map(),   // any member uid -> its row
+  search: { query: "", results: null, busy: false, seq: 0, label: "" },
+  view: null,         // "vip" or "scheduled" when a smart mailbox is shown
+  schedule: { sends: [], snoozes: [] },
+  current: null,      // MessageDetail shown in the reader
+  loadingMore: false,
+};
+
+// ---------- settings (stored on this PC in the app's WebView2 profile) ----------
+
+const DEFAULT_SETTINGS = {
+  aliases: "",
+  sidebarWidth: 230,
+  listWidth: 360,
+  blockTrackers: true,
+  imageSenders: [],
+  sort: "date-desc",
+  conversations: true,
+  theme: "system",
+  confirmDelete: false,
+  fromName: "",
+  fromEmail: "",
+  signature: "",
+  quoteReplies: true,
+  undoSendDelay: "10",
+  markRead: "open",
+  loadRemoteImages: false,
+  fontSize: "14",
+};
+
+let settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem("halcyon.settings") || localStorage.getItem("cirrus.settings") || "{}") };
+
+function saveSettings() {
+  localStorage.setItem("halcyon.settings", JSON.stringify(settings));
+  applySettings();
+}
+
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+
+function applySettings() {
+  if (settings.theme === "system") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.dataset.theme = settings.theme;
+  // Keep the native Windows title bar in the same light/dark theme as the app.
+  const dark = settings.theme === "dark" || (settings.theme === "system" && darkQuery.matches);
+  invoke("set_titlebar_theme", { dark }).catch(() => {});
+}
+darkQuery.addEventListener("change", applySettings);
+
+// Preferences the Rust side owns (tray, background, autostart, notifications).
+let prefs = { notifications: true, notification_sound: true, run_in_background: true, show_tray_icon: true, start_with_windows: false };
+
+async function loadPrefs() {
+  try { prefs = await invoke("get_prefs"); } catch (e) { console.warn(e); }
+}
+
+async function savePref(key, value) {
+  try {
+    prefs = await invoke("set_prefs", { prefs: { ...prefs, [key]: value } });
+  } catch (e) {
+    toast(String(e));
+  }
+  openSettings(); // re-sync toggles with what actually got applied
+}
+
+const ICONS = {
+  inbox: '<path d="M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5"/>',
+  drafts: '<path d="M4 20h4l10.5-10.5-4-4L4 16v4z"/>',
+  sent: '<path d="M21 3 3 11l7 3 3 7z M10 14l11-11"/>',
+  archive: '<path d="M3 5h18v4H3zM5 9v10h14V9M10 13h4"/>',
+  junk: '<path d="M12 3 2 20h20zM12 10v4M12 17v.5"/>',
+  trash: '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>',
+  other: '<path d="M3 6h7l2 2h9v11H3z"/>',
+  snoozed: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M5 3 2 6M19 3l3 3"/>',
+  vip: '<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.8l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8z"/>',
+  scheduled: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+};
+
+const NICE_NAMES = { INBOX: "Inbox", "Sent Messages": "Sent", "Deleted Messages": "Trash" };
+
+// ---------- helpers ----------
+
+function toast(text, ms = 2600) {
+  const t = $("toast");
+  t.textContent = text;
+  t.classList.remove("hidden");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.add("hidden"), ms);
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function displayName(addr) {
+  const m = /^(.*?)\s*<.*>$/.exec(addr || "");
+  return (m && m[1].replace(/^"|"$/g, "")) || addr || "(unknown)";
+}
+
+function emailOf(addr) {
+  const m = /<([^>]+)>/.exec(addr || "");
+  return (m ? m[1] : addr || "").trim().toLowerCase();
+}
+
+function initials(addr) {
+  const n = displayName(addr).replace(/[^\p{L}\p{N} ]/gu, "").trim().split(/\s+/);
+  return ((n[0]?.[0] || "?") + (n.length > 1 ? n[n.length - 1][0] : "")).toUpperCase();
+}
+
+function shortDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString())
+    return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  if (now - d < 6 * 864e5) return d.toLocaleDateString([], { weekday: "long" });
+  return d.toLocaleDateString([], { day: "numeric", month: "numeric", year: "2-digit" });
+}
+
+function longDate(iso) {
+  return iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+}
+
+function openExternal(url) {
+  invoke("open_link", { url }).catch((e) => toast(String(e)));
+}
+
+// ---------- sign-in ----------
+
+async function boot() {
+  try {
+    const saved = await invoke("restore_session");
+    if (saved) return enterApp(saved);
+  } catch (e) {
+    console.error(e);
+  }
+  showSignin();
+}
+
+function showSignin() {
+  $("app").classList.add("hidden");
+  $("signin").classList.remove("hidden");
+  $("si-email").focus();
+}
+
+$("signin-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = $("si-submit");
+  btn.disabled = true; btn.textContent = "Signing in…";
+  $("si-error").classList.add("hidden");
+  try {
+    const saved = await invoke("sign_in", {
+      email: $("si-email").value,
+      displayName: $("si-name").value,
+      password: $("si-pass").value,
+    });
+    $("si-pass").value = "";
+    enterApp(saved);
+  } catch (e) {
+    $("si-error").textContent = String(e);
+    $("si-error").classList.remove("hidden");
+  } finally {
+    btn.disabled = false; btn.textContent = "Sign In";
+  }
+});
+
+$("btn-signout").addEventListener("click", async () => {
+  closeSettings();
+  await invoke("sign_out").catch(() => {});
+  state.pages.clear(); state.details.clear(); state.account = null;
+  showSignin();
+});
+
+async function enterApp(saved) {
+  state.account = saved;
+  if (!settings.fromName) { settings.fromName = saved.display_name; saveSettings(); }
+  $("account-email").textContent = saved.email;
+  $("signin").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  // Saved folders first, so the sidebar is complete at once (and offline).
+  try { const f = await invoke("cached_folders"); if (Array.isArray(f) && f.length && !state.folders.length) state.folders = f; } catch {}
+  renderFolders(); // placeholder Inbox so the window is never empty
+  selectFolder("INBOX");
+  invoke("is_online").then((on) => setOffline(on === false)).catch(() => {});
+  loadContacts();
+  try {
+    state.folders = await invoke("list_folders");
+    renderFolders();
+  } catch (e) {
+    toast(String(e));
+  }
+  loadSentIndex();
+  loadSchedule();
+}
+
+// ---------- folders ----------
+
+function renderFolders() {
+  const nav = $("folders");
+  nav.replaceChildren();
+  const list = state.folders.length ? state.folders : [{ name: "INBOX", role: "inbox", selectable: true }];
+  for (const f of list) {
+    if (!f.selectable) continue;
+    const item = el("div", "folder" + (f.name === state.folder && !state.view ? " active" : ""));
+    item.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[f.role] || ICONS.other}</svg>`;
+    item.append(el("span", "name", NICE_NAMES[f.name] || f.name));
+    const p = state.pages.get(f.name);
+    const unread = p ? p.messages.filter((m) => !m.seen).length : 0;
+    if (unread && f.role === "inbox") item.append(el("span", "badge", String(unread)));
+    item.dataset.folder = f.name;
+    item.addEventListener("click", () => selectFolder(f.name));
+    if (f.role === "trash") item.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      showMenu([{ label: "Empty Trash", danger: true, action: () => emptyTrash(f.name) }], ev.clientX, ev.clientY);
+    });
+    nav.append(item);
+    if (f.role === "inbox") {
+      if ((prefs.vips || []).length) nav.append(smartItem("vip", "VIPs", showVips));
+      if (state.schedule.sends.length) nav.append(smartItem("scheduled", "Scheduled", showScheduled, state.schedule.sends.length));
+    }
+  }
+}
+
+function smartItem(view, label, onClick, count) {
+  const item = el("div", "folder smart" + (state.view === view ? " active" : ""));
+  item.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[view]}</svg>`;
+  item.append(el("span", "name", label));
+  if (count) item.append(el("span", "badge", String(count)));
+  item.addEventListener("click", onClick);
+  return item;
+}
+
+function selectFolder(name) {
+  state.folder = name;
+  state.selected = null;
+  state.multi.clear();
+  state.anchor = null;
+  state.search.results = null;
+  state.search.label = "";
+  state.view = null;
+  $("folder-title").textContent = NICE_NAMES[name] || name;
+  renderFolders();
+  showEmptyReader();
+  const cached = state.pages.get(name);
+  if (cached) renderList();
+  else {
+    renderSkeleton();
+    // Show the copy saved on this PC while the live list loads.
+    invoke("cached_list", { folder: name }).then((page) => {
+      if (!page || state.pages.get(name) || state.folder !== name) return;
+      state.pages.set(name, { total: page.total, page: 0, messages: page.messages });
+      renderList();
+      renderFolders();
+    }).catch(() => {});
+  }
+  loadFolder(name).then(() => { if (state.search.query && state.folder === name) runSearch(); });
+}
+
+async function loadFolder(name) {
+  let fresh = [];
+  try {
+    const page = await invoke("list_messages", { folder: name, page: 0 });
+    const prev = state.pages.get(name);
+    // Keep already-loaded older pages when refreshing the top.
+    const older = prev ? prev.messages.filter((m) => !page.messages.some((n) => n.uid === m.uid) && m.uid < (page.messages.at(-1)?.uid ?? 0)) : [];
+    state.pages.set(name, { total: page.total, page: prev ? prev.page : 0, messages: page.messages.concat(older) });
+    if (prev) {
+      const before = prev.messages.reduce((mx, m) => Math.max(mx, m.uid), 0);
+      fresh = page.messages.filter((m) => m.uid > before && !m.seen);
+    }
+    if (state.folder === name) { renderList(); prefetchTop(name); }
+    renderFolders();
+  } catch (e) {
+    toast(String(e));
+    if (!state.pages.get(name) && state.folder === name) $("list").replaceChildren(el("div", "more", "Could not load messages."));
+  }
+  if (name === "INBOX") reportUnread();
+  return fresh;
+}
+
+// ---------- live updates (IMAP IDLE runs in Rust; it tells us when the Inbox changes) ----------
+
+async function checkMail() {
+  if (!state.account) return;
+  await loadFolder("INBOX");
+  if (state.folder !== "INBOX") loadFolder(state.folder);
+}
+
+function reportUnread() {
+  const p = state.pages.get("INBOX");
+  const count = p ? p.messages.filter((m) => !m.seen).length : 0;
+  invoke("set_unread_count", { count }).catch(() => {});
+}
+
+function showPushStatus(status) {
+  const elx = $("push-status");
+  const text = { connected: "Arrives instantly (push is on)", reconnecting: "Reconnecting…", off: "Not connected" }[status] || status;
+  elx.textContent = text;
+  elx.className = "status " + (status === "connected" ? "ok" : status === "reconnecting" ? "warn" : "");
+}
+
+let refreshTimer = null;
+window.__TAURI__.event.listen("inbox-changed", () => {
+  // Coalesce bursts (new mail + flag changes) into one refresh.
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => { if (state.account) loadFolder("INBOX"); }, 250);
+});
+window.__TAURI__.event.listen("push-status", (ev) => showPushStatus(ev.payload));
+
+// Safety net in case the push connection silently stalls.
+setInterval(() => { if (state.account && !document.hidden) checkMail(); }, 15 * 60_000);
+
+// ---------- message list ----------
+
+function renderSkeleton() {
+  const list = $("list");
+  list.replaceChildren();
+  for (let i = 0; i < 10; i++) {
+    const s = el("div", "skeleton");
+    s.append(el("div"), el("div"));
+    list.append(s);
+  }
+  $("folder-count").textContent = "";
+}
+
+// ---------- what the list shows: search, sort, conversations ----------
+
+function baseMessages() {
+  if (state.search.results) return state.search.results;
+  return state.pages.get(state.folder)?.messages || [];
+}
+
+const SORTS = {
+  "date-desc": ["Newest First", (a, b) => cmpDate(b, a)],
+  "date-asc": ["Oldest First", (a, b) => cmpDate(a, b)],
+  from: ["Sender", (a, b) => displayName(a.from).localeCompare(displayName(b.from), undefined, { sensitivity: "base" }) || cmpDate(b, a)],
+  subject: ["Subject", (a, b) => normSubject(a.subject).localeCompare(normSubject(b.subject)) || cmpDate(b, a)],
+  unread: ["Unread First", (a, b) => (a.seen - b.seen) || cmpDate(b, a)],
+  flagged: ["Flagged First", (a, b) => (b.flagged - a.flagged) || cmpDate(b, a)],
+};
+function cmpDate(a, b) { return (Date.parse(a.date) || 0) - (Date.parse(b.date) || 0) || a.uid - b.uid; }
+
+function normSubject(s) {
+  return (s || "").replace(/^\s*((re|fw|fwd|aw|sv|wg|antw)\s*(\[\d+\])?\s*[:：]\s*)+/i, "").trim().toLowerCase();
+}
+const REPLY_RE = /^\s*(re|fw|fwd|aw|sv|wg|antw)\s*(\[\d+\])?\s*[:：]/i;
+function bareId(id) { return (id || "").trim().replace(/^<|>$/g, "").toLowerCase(); }
+
+/** Groups messages into conversations: linked by reply headers, or a reply with the same subject. */
+function groupConversations(msgs) {
+  const parent = new Map();
+  const find = (k) => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
+  const add = (k) => { if (!parent.has(k)) parent.set(k, k); };
+  const union = (a, b) => { add(a); add(b); const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+  const bySubject = new Map();
+  for (const m of msgs) {
+    const key = "u" + m.uid;
+    add(key);
+    if (m.message_id) union(key, "id:" + bareId(m.message_id));
+    for (const r of [...(m.in_reply_to || []), ...(m.references || [])]) if (r) union(key, "id:" + bareId(r));
+    const ns = normSubject(m.subject);
+    if (ns.length >= 4) {
+      if (!bySubject.has(ns)) bySubject.set(ns, { keys: [], reply: false });
+      const g = bySubject.get(ns);
+      g.keys.push(key);
+      if (REPLY_RE.test(m.subject) || (m.in_reply_to || []).length) g.reply = true;
+    }
+  }
+  for (const g of bySubject.values()) if (g.reply) for (const k of g.keys.slice(1)) union(g.keys[0], k);
+  const groups = new Map();
+  for (const m of msgs) {
+    const r = find("u" + m.uid);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(m);
+  }
+  return (m) => groups.get(find("u" + m.uid));
+}
+
+function computeRows() {
+  const msgs = baseMessages().slice().sort((SORTS[settings.sort] || SORTS["date-desc"])[1]);
+  const rows = [];
+  state.rowOf = new Map();
+  if (settings.conversations && !isDraftsFolder(state.folder)) {
+    const groupOf = groupConversations(msgs);
+    const seen = new Set();
+    for (const m of msgs) {
+      const g = groupOf(m);
+      if (seen.has(g)) continue;
+      seen.add(g);
+      const members = g.slice().sort((a, b) => cmpDate(b, a));
+      const row = { uid: members[0].uid, members };
+      rows.push(row);
+      for (const x of members) state.rowOf.set(x.uid, row);
+    }
+  } else {
+    for (const m of msgs) { const row = { uid: m.uid, members: [m] }; rows.push(row); state.rowOf.set(m.uid, row); }
+  }
+  state.rows = rows;
+  return rows;
+}
+
+function rowSenders(row) {
+  const names = [];
+  for (const m of row.members) {
+    const n = displayName(m.from);
+    if (!names.includes(n)) names.push(n);
+  }
+  return names.slice(0, 3).join(", ");
+}
+
+function renderList() {
+  const p = state.pages.get(state.folder);
+  if (!p) return;
+  const list = $("list");
+  const scroll = list.scrollTop;
+  const frag = document.createDocumentFragment();
+  for (const r of computeRows()) {
+    const latest = r.members[0];
+    const unread = r.members.some((m) => !m.seen);
+    const row = el("div", "row" + (unread ? " unread" : "") + (isSelected(r.uid) ? " selected" : ""));
+    row.dataset.uid = r.uid;
+    row.draggable = true;
+    const top = el("div", "top");
+    const fromEl = el("span", "from", r.members.length > 1 ? rowSenders(r) : displayName(latest.from));
+    if (r.members.some((m) => isVip(m.from))) fromEl.prepend(el("span", "vip-star", "★"));
+    top.append(fromEl);
+    if (r.members.length > 1) top.append(el("span", "count", String(r.members.length)));
+    const snoozed = folderRole(state.folder) === "snoozed" && state.schedule.snoozes.find((z) => bareId(z.message_id) === bareId(latest.message_id));
+    top.append(el("span", "date" + (snoozed ? " until" : ""), snoozed ? "Until " + fmtWhen(new Date(snoozed.until * 1000)) : shortDate(latest.date)));
+    const bottom = el("div", "bottom");
+    bottom.append(el("span", "subject", latest.subject));
+    if (r.members.some((m) => m.flagged)) bottom.append(el("span", "flag", "⚑"));
+    row.append(top, bottom);
+    frag.append(row);
+  }
+  const searching = !!state.search.results;
+  if (searching) {
+    if (state.search.busy) frag.append(el("div", "more", "Searching iCloud…"));
+    else if (!state.rows.length) frag.append(el("div", "more", "No results"));
+  } else if (p.messages.length < p.total) frag.append(el("div", "more", "Loading more…"));
+  else if (!p.messages.length) frag.append(el("div", "more", "No messages"));
+  list.replaceChildren(frag);
+  list.scrollTop = scroll;
+  if (searching) {
+    const n = state.search.results.length;
+    $("folder-count").textContent = state.search.label
+      ? `${n} message${n === 1 ? "" : "s"} from ${state.search.label}`
+      : `${n} result${n === 1 ? "" : "s"} for “${state.search.query}”`;
+  } else {
+    const unread = p.messages.filter((m) => !m.seen).length;
+    $("folder-count").textContent = `${p.total} messages${unread ? `, ${unread} unread` : ""}`;
+  }
+  $("btn-empty-trash").classList.toggle("hidden", folderRole(state.folder) !== "trash" || !p.total || searching);
+}
+
+async function loadMore() {
+  const p = state.pages.get(state.folder);
+  if (!p || state.loadingMore || state.search.results || p.messages.length >= p.total) return;
+  state.loadingMore = true;
+  const folder = state.folder;
+  try {
+    const page = await invoke("list_messages", { folder, page: p.page + 1 });
+    const have = new Set(p.messages.map((m) => m.uid));
+    p.messages = p.messages.concat(page.messages.filter((m) => !have.has(m.uid)));
+    p.page += 1;
+    p.total = page.total;
+    if (state.folder === folder) renderList();
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    state.loadingMore = false;
+  }
+}
+
+$("list").addEventListener("click", (ev) => {
+  const row = ev.target.closest(".row");
+  if (!row) return;
+  const uid = Number(row.dataset.uid);
+  if (ev.ctrlKey || ev.metaKey) toggleInSelection(uid);
+  else if (ev.shiftKey && state.anchor != null) selectRange(state.anchor, uid);
+  else openRow(uid);
+});
+// Shift+click should not select text
+$("list").addEventListener("mousedown", (ev) => { if (ev.shiftKey) ev.preventDefault(); });
+
+$("list").addEventListener("dblclick", (ev) => {
+  const row = ev.target.closest(".row");
+  if (row && isDraftsFolder(state.folder) && state.current && state.current.uid === Number(row.dataset.uid)) editDraft(state.current);
+});
+
+$("list").addEventListener("scroll", () => {
+  const l = $("list");
+  if (l.scrollTop + l.clientHeight > l.scrollHeight - 300) loadMore();
+}, { passive: true });
+
+function summary(uid) {
+  return state.pages.get(state.folder)?.messages.find((m) => m.uid === uid)
+    || state.search.results?.find((m) => m.uid === uid);
+}
+
+// ---------- multiple selection ----------
+
+function isSelected(uid) {
+  return state.multi.size ? state.multi.has(uid) : uid === state.selected;
+}
+
+/** The messages an action applies to (every message of a selected conversation). */
+function selectedUids() {
+  const reps = state.multi.size ? state.rows.filter((r) => state.multi.has(r.uid)).map((r) => r.uid)
+    : state.selected != null ? [state.selected] : [];
+  const out = [];
+  for (const u of reps) for (const m of (state.rowOf.get(u)?.members || [{ uid: u }])) out.push(m.uid);
+  return out;
+}
+
+function toggleInSelection(uid) {
+  if (!state.multi.size && state.selected != null) state.multi.add(state.selected);
+  if (state.multi.has(uid)) state.multi.delete(uid); else state.multi.add(uid);
+  state.anchor = uid;
+  if (state.multi.has(uid)) state.selected = uid;
+  else if (!state.multi.has(state.selected)) state.selected = [...state.multi].at(-1) ?? null;
+  selectionChanged();
+}
+
+function selectRange(fromUid, toUid) {
+  const a = state.rows.findIndex((r) => r.uid === fromUid);
+  const b = state.rows.findIndex((r) => r.uid === toUid);
+  if (a < 0 || b < 0) return openRow(toUid);
+  const [lo, hi] = a < b ? [a, b] : [b, a];
+  state.multi = new Set(state.rows.slice(lo, hi + 1).map((r) => r.uid));
+  state.selected = toUid;
+  selectionChanged();
+}
+
+function selectAll() {
+  if (!state.rows.length) return;
+  state.multi = new Set(state.rows.map((r) => r.uid));
+  state.anchor = state.rows[0].uid;
+  selectionChanged();
+}
+
+function selectionChanged() {
+  markSelectedRow();
+  if (state.multi.size > 1) renderBulkPane();
+  else if (state.multi.size === 1) openRow([...state.multi][0], { keepAnchor: true });
+  else { state.selected = null; showEmptyReader(); }
+}
+
+function renderBulkPane() {
+  clearTimeout(openMessage.readTimer);
+  state.current = null;
+  const uids = selectedUids();
+  const sums = uids.map(summary).filter(Boolean);
+  const anyUnread = sums.some((s) => !s.seen);
+  const anyUnflagged = sums.some((s) => !s.flagged);
+  const box = el("div", "empty bulk");
+  box.innerHTML = '<svg viewBox="0 0 24 24"><path d="M6 4h14v11M3 8l8 5.5L19 8M3 7h16v13H3z"/></svg>';
+  const nRows = state.multi.size;
+  box.append(el("div", "bulk-title", nRows === uids.length ? `${uids.length} messages selected` : `${nRows} conversations selected (${uids.length} messages)`));
+  const actions = el("div", "bulk-actions");
+  const add = (label, fn, cls = "") => {
+    const b = el("button", "bulk-btn " + cls, label);
+    b.type = "button";
+    b.addEventListener("click", fn);
+    actions.append(b);
+  };
+  add(anyUnread ? "Mark as Read" : "Mark as Unread", () => setFlagFor(uids, "seen", anyUnread));
+  add(anyUnflagged ? "Flag" : "Unflag", () => setFlagFor(uids, "flagged", anyUnflagged));
+  if (folderRole(state.folder) !== "snoozed") add("Snooze…", (ev) => { const r = ev.currentTarget.getBoundingClientRect(); showMenu(snoozeItems(uids), r.left, r.bottom + 4); });
+  add("Move to…", (ev) => { const r = ev.currentTarget.getBoundingClientRect(); showMenu(moveItems(uids), r.left, r.bottom + 4); });
+  add(folderRole(state.folder) === "trash" ? "Delete Permanently" : "Delete", () => deleteSelected(), "danger");
+  box.append(actions, el("div", "muted small", "Tip: drag them onto a mailbox to move them. Esc clears the selection."));
+  $("reader").replaceChildren(box);
+}
+
+function markSelectedRow() {
+  for (const r of $("list").querySelectorAll(".row")) {
+    const uid = Number(r.dataset.uid);
+    r.classList.toggle("selected", isSelected(uid));
+    r.classList.toggle("unread", !summary(uid)?.seen);
+  }
+  $("list").querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
+}
+
+// ---------- reader ----------
+
+function showEmptyReader() {
+  state.current = null;
+  const box = el("div", "empty");
+  box.innerHTML = '<svg viewBox="0 0 24 24"><path d="M3 7l9 6 9-6M4 5h16v14H4z"/></svg>';
+  box.append(el("div", null, "No message selected"));
+  $("reader").replaceChildren(box);
+}
+
+/** Initials on a soft colour picked from the sender's address, so people are easy to spot. */
+function avatar(addr) {
+  const a = el("div", "avatar", initials(addr));
+  let h = 0;
+  for (const c of emailOf(addr)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const hue = h % 360;
+  a.style.background = `linear-gradient(180deg, hsl(${hue} 45% 62%), hsl(${hue} 45% 52%))`;
+  return a;
+}
+
+/** Opens a list row: a single message, or a whole conversation. */
+function openRow(uid, opts = {}) {
+  const row = state.rowOf.get(uid);
+  if (row && row.members.length > 1) return openConversation(row, opts);
+  return openMessage(uid, opts);
+}
+
+async function openConversation(row, opts = {}) {
+  const uid = row.uid;
+  const folder = state.folder;
+  state.selected = uid;
+  state.multi = new Set([uid]);
+  if (!opts.keepAnchor) state.anchor = uid;
+  markSelectedRow();
+  clearTimeout(openMessage.readTimer);
+  const token = (openConversation.token = (openConversation.token || 0) + 1);
+  const items = row.members.map((m, i) => ({ folder, summary: m, latest: i === 0 }));
+  const withSent = sentIndex.folder && sentIndex.folder !== folder;
+  const stillOpen = () => openConversation.token === token && state.selected === uid;
+  // Your replies live in Sent. Recent ones are already in memory, so they show up immediately.
+  if (withSent && sentIndex.ready) {
+    for (const m of sentFor(row.members)) items.push({ folder: sentIndex.folder, summary: m, sent: true });
+  }
+  items.sort((a, b) => cmpDate(b.summary, a.summary));
+  renderConversation(row, items);
+  if (withSent) {
+    // Older replies than we keep in memory: ask iCloud first, before any body downloads
+    // queue up on the background connection, and slot them in quietly.
+    const lookup = () => lookupOlderSent(row, items).then((extra) => {
+      if (!extra.length || !stillOpen()) return;
+      for (const m of extra) { items.push({ folder: sentIndex.folder, summary: m, sent: true }); insertConvCard(items.at(-1)); }
+      prefetchSentBodies(extra);
+    });
+    if (sentIndex.ready) lookup();
+    else {
+      // The Sent list is still loading: show the conversation now, add your replies when it arrives.
+      sentIndex.loading?.then(() => {
+        if (!stillOpen()) return;
+        const extra = sentFor(row.members);
+        for (const m of extra) { items.push({ folder: sentIndex.folder, summary: m, sent: true }); insertConvCard(items.at(-1)); }
+        prefetchSentBodies(extra);
+        lookup();
+      });
+    }
+  }
+  // Fetch the collapsed messages in the background so expanding one is instant
+  // (the expanded ones are already loading on the main connection).
+  const open = new Set([...document.querySelectorAll("#conv .conv-card.open")].map((c) => c.dataset.key));
+  prefetchSentBodies(items.filter((i) => i.sent && !open.has(`${i.folder}:${i.summary.uid}`)).map((i) => i.summary));
+  prefetchUids(folder, row.members.slice(1).map((m) => m.uid));
+  const unread = row.members.filter((m) => !m.seen).map((m) => m.uid);
+  if (unread.length && !opts.noMarkRead) {
+    if (settings.markRead === "open") setFlagFor(unread, "seen", true);
+    else if (settings.markRead === "delay")
+      openMessage.readTimer = setTimeout(() => { if (state.selected === uid) setFlagFor(unread, "seen", true); }, 3000);
+  }
+  prefetchAround(uid);
+}
+
+function renderConversation(row, items) {
+  state.current = null;
+  const latest = row.members[0];
+  const head = el("div", "conv-head");
+  head.append(el("div", "subject", latest.subject), el("div", "line conv-count", `${items.length} messages`));
+  const box = el("div", "conv");
+  box.id = "conv";
+  const expandFirst = new Set([items[0].summary.uid + ":" + items[0].folder]);
+  for (const it of items) if (!it.summary.seen) expandFirst.add(it.summary.uid + ":" + it.folder);
+  for (const it of items) box.append(convCard(it, expandFirst.has(it.summary.uid + ":" + it.folder)));
+  $("reader").replaceChildren(head, box);
+}
+
+function convCard(it, expanded) {
+  const s = it.summary;
+  const card = el("div", "conv-card" + (expanded ? " open" : ""));
+  card.dataset.time = String(Date.parse(s.date) || 0);
+  card.dataset.key = `${it.folder}:${s.uid}`;
+  const top = el("div", "conv-top");
+  const meta = el("div", "conv-meta");
+  const fromLine = el("div", "from", displayName(s.from));
+  if (it.sent) fromLine.append(el("span", "conv-tag", "Sent"));
+  meta.append(fromLine, el("div", "line", s.to ? "To: " + s.to : ""));
+  const actions = el("div", "conv-actions");
+  const act = (title, path, fn) => {
+    const b = el("button", "icon-btn");
+    b.title = title;
+    b.innerHTML = `<svg viewBox="0 0 24 24">${path}</svg>`;
+    b.addEventListener("click", async (ev) => { ev.stopPropagation(); const d = await loadDetail(it); if (d) { state.current = d; fn(); } });
+    actions.append(b);
+  };
+  act("Reply", '<path d="M10 6 4 12l6 6M4 12h10a6 6 0 0 1 6 6"/>', () => reply(false));
+  act("Reply all", '<path d="M12 6 6 12l6 6M8 6 2 12l6 6M6 12h8a6 6 0 0 1 6 6"/>', () => reply(true));
+  act("Forward", '<path d="M14 6l6 6-6 6M20 12H10a6 6 0 0 0-6 6"/>', forward);
+  top.append(avatar(s.from), meta, el("div", "msg-date", shortDate(s.date)), actions);
+  const body = el("div", "conv-body");
+  card.append(top, body);
+  const fill = async () => {
+    if (body.dataset.loaded) return;
+    body.dataset.loaded = "1";
+    body.replaceChildren(skeletonLines());
+    const d = await loadDetail(it);
+    if (!d) { body.replaceChildren(el("div", "muted small", "Could not load this message.")); delete body.dataset.loaded; return; }
+    if (it.latest) state.current = d; // the toolbar's Reply/Forward answer the newest message
+    body.replaceChildren(...messageParts(d, () => { delete body.dataset.loaded; fill(); }, true));
+  };
+  top.addEventListener("click", () => {
+    card.classList.toggle("open");
+    if (card.classList.contains("open")) fill();
+  });
+  if (expanded) fill();
+  return card;
+}
+
+/** Adds a card to the open conversation at its place by date, without redrawing the others. */
+function insertConvCard(it) {
+  const box = $("conv");
+  if (!box) return;
+  const card = convCard(it, false);
+  card.classList.add("arrive");
+  const t = Number(card.dataset.time);
+  const after = [...box.children].find((c) => Number(c.dataset.time) < t);
+  box.insertBefore(card, after || null);
+  const n = box.children.length;
+  const count = document.querySelector(".conv-count");
+  if (count) count.textContent = `${n} messages`;
+}
+
+// ---------- Sent index: recent Sent headers kept in memory for conversations ----------
+
+const sentIndex = { folder: null, msgs: [], ready: false, loading: null, olderCache: new Map() };
+const SENT_INDEX_SIZE = 300;
+
+function loadSentIndex() {
+  const sent = state.folders.find((f) => f.role === "sent")?.name;
+  if (!sent) return Promise.resolve();
+  sentIndex.folder = sent;
+  sentIndex.loading = invoke("recent_headers", { folder: sent, count: SENT_INDEX_SIZE })
+    .then((msgs) => { sentIndex.msgs = Array.isArray(msgs) ? msgs : []; sentIndex.ready = true; prefetchSentForRows(state.rows.slice(0, 15)); })
+    .catch(() => {});
+  return sentIndex.loading;
+}
+
+/** Sent messages that belong to a conversation (they reply to it, or it replies to them). */
+function sentFor(members) {
+  const ids = new Set();
+  const refs = new Set();
+  for (const m of members) {
+    if (m.message_id) ids.add(bareId(m.message_id));
+    for (const r of [...(m.in_reply_to || []), ...(m.references || [])]) refs.add(bareId(r));
+  }
+  const out = [];
+  for (const s of sentIndex.msgs) {
+    const sid = bareId(s.message_id);
+    const links = [...(s.in_reply_to || []), ...(s.references || [])].map(bareId);
+    if ((sid && refs.has(sid)) || links.some((l) => ids.has(l))) out.push(s);
+  }
+  return out;
+}
+
+/** Replies the conversation points to that aren't in this mailbox or the recent Sent list. */
+async function lookupOlderSent(row, items) {
+  const known = new Set(items.map((i) => bareId(i.summary.message_id)).filter(Boolean));
+  const oldestSent = sentIndex.msgs.length >= SENT_INDEX_SIZE ? Math.min(...sentIndex.msgs.map((m) => Date.parse(m.date) || Infinity)) : null;
+  if (oldestSent == null) return []; // the whole Sent mailbox is already in memory
+  const missing = new Set();
+  for (const m of row.members) for (const r of [...(m.in_reply_to || []), ...(m.references || [])]) {
+    const id = bareId(r);
+    if (id && !known.has(id)) missing.add(id);
+  }
+  if (!missing.size || (Date.parse(row.members.at(-1).date) || 0) > oldestSent) return [];
+  const key = [...missing].sort().join(" ");
+  if (!sentIndex.olderCache.has(key)) {
+    sentIndex.olderCache.set(key, invoke("related_messages", { folder: sentIndex.folder, messageIds: [...missing] }).catch(() => []));
+  }
+  const found = await sentIndex.olderCache.get(key);
+  return found.filter((m) => !known.has(bareId(m.message_id)));
+}
+
+async function loadDetail(it) {
+  const key = `${it.folder}:${it.summary.uid}`;
+  let d = state.details.get(key);
+  if (d) return d;
+  try {
+    d = await invoke("get_message", { folder: it.folder, uid: it.summary.uid });
+    remember(key, d);
+    return d;
+  } catch (e) {
+    toast(String(e));
+    return null;
+  }
+}
+
+function skeletonLines() {
+  const body = el("div", "body-skeleton");
+  for (const w of [92, 85, 96, 60]) { const line = el("div"); line.style.width = w + "%"; body.append(line); }
+  return body;
+}
+
+async function openMessage(uid, opts = {}) {
+  state.selected = uid;
+  state.multi = new Set([uid]);
+  if (!opts.keepAnchor) state.anchor = uid;
+  const folder = state.folder;
+  markSelectedRow();
+  clearTimeout(openMessage.readTimer);
+  const key = `${folder}:${uid}`;
+  let detail = state.details.get(key);
+  if (!detail) {
+    // Instant feedback: show what we already know (sender, subject, date) while the body loads.
+    const s0 = summary(uid);
+    if (s0) renderPlaceholder(s0);
+    try {
+      detail = await invoke("get_message", { folder, uid });
+      remember(key, detail);
+    } catch (e) {
+      if (state.selected === uid) $("reader").replaceChildren(el("div", "empty", String(e)));
+      return;
+    }
+  }
+  if (state.selected !== uid || state.folder !== folder) return;
+  renderMessage(detail);
+  // Mark as read after the body is on screen, so it never delays opening.
+  const s = summary(uid);
+  if (s && !s.seen && !opts.noMarkRead) {
+    if (settings.markRead === "open") setSeen(uid, true);
+    else if (settings.markRead === "delay")
+      openMessage.readTimer = setTimeout(() => { if (state.selected === uid) setSeen(uid, true); }, 3000);
+  }
+  prefetchAround(uid);
+}
+
+function remember(key, detail) {
+  state.details.set(key, detail);
+  if (state.details.size > 200) state.details.delete(state.details.keys().next().value);
+}
+
+/** Header with a shimmering body: shown for the split second a message is loading. */
+function renderPlaceholder(s) {
+  const head = el("div", "msg-head");
+  const meta = el("div", "msg-meta");
+  meta.append(el("div", "from", displayName(s.from)), el("div", "line", "\u00a0"), el("div", "subject", s.subject));
+  head.append(avatar(s.from), meta, el("div", "msg-date", longDate(s.date)));
+  const body = el("div", "body-skeleton");
+  for (const w of [92, 85, 96, 60, 0, 88, 74]) {
+    const line = el("div");
+    line.style.width = w + "%";
+    if (!w) line.style.visibility = "hidden";
+    body.append(line);
+  }
+  $("reader").replaceChildren(head, body);
+}
+
+// ---------- prefetch: download likely-next messages in the background ----------
+
+const PREFETCH_MAX_SIZE = 600 * 1024; // skip big messages (attachments) to save bandwidth
+
+function prefetchUids(folder, uids) {
+  const p = state.pages.get(folder);
+  if (!p) return;
+  const want = uids.filter((u) => {
+    if (state.details.has(`${folder}:${u}`)) return false;
+    const m = p.messages.find((x) => x.uid === u);
+    return m && m.size < PREFETCH_MAX_SIZE;
+  });
+  if (!want.length) return;
+  // Rust keeps the parsed bodies; get_message then answers from memory.
+  invoke("prefetch", { folder, uids: want }).catch(() => {});
+}
+
+function prefetchAround(uid) {
+  const i = state.rows.findIndex((r) => r.uid === uid);
+  if (i < 0) return;
+  const near = [i + 1, i + 2, i - 1, i + 3].map((j) => state.rows[j]).filter(Boolean);
+  prefetchUids(state.folder, near.map((r) => r.uid));
+  prefetchSentForRows(near);
+}
+
+function prefetchTop(folder) {
+  const p = state.pages.get(folder);
+  if (p) prefetchUids(folder, p.messages.slice(0, 15).map((m) => m.uid));
+  if (folder === state.folder) prefetchSentForRows(state.rows.slice(0, 15));
+}
+
+/** Downloads Sent messages (your replies) in the background so conversations open with them ready. */
+function prefetchSentBodies(summaries) {
+  if (!sentIndex.folder) return;
+  const uids = summaries
+    .filter((s) => s.size < PREFETCH_MAX_SIZE && !state.details.has(`${sentIndex.folder}:${s.uid}`))
+    .map((s) => s.uid);
+  // Rust skips what it already holds, so repeating this costs nothing.
+  if (uids.length) invoke("prefetch", { folder: sentIndex.folder, uids: uids.slice(0, 20) }).catch(() => {});
+}
+
+/** Your replies in the conversations of these list rows, fetched ahead of opening them. */
+function prefetchSentForRows(rows) {
+  if (!settings.conversations || !sentIndex.ready || !sentIndex.folder || sentIndex.folder === state.folder) return;
+  const out = [];
+  for (const r of rows) if (r.members?.length) out.push(...sentFor(r.members));
+  prefetchSentBodies(out);
+}
+
+function renderMessage(m) {
+  state.current = m;
+  const head = el("div", "msg-head");
+  const meta = el("div", "msg-meta");
+  meta.append(el("div", "from", displayName(m.from)));
+  meta.append(el("div", "line", "To: " + m.to.join(", ")));
+  if (m.cc.length) meta.append(el("div", "line", "Cc: " + m.cc.join(", ")));
+  meta.append(el("div", "subject", m.subject));
+  head.append(avatar(m.from), meta, el("div", "msg-date", longDate(m.date)));
+  $("reader").replaceChildren(head, ...messageParts(m, () => renderMessage(m), false));
+}
+
+/** Attachments, notices and the sandboxed body of one message. */
+function messageParts(m, rerender, autoHeight) {
+  const parts = [];
+  if (m.attachments.length) parts.push(attachmentStrip(m));
+
+  if (isDraftsFolder(m.folder)) {
+    const bar = el("div", "image-bar");
+    const btn = el("button", "btn primary small-btn", "Edit Draft");
+    btn.addEventListener("click", () => editDraft(m));
+    bar.append(el("span", null, "This message is a draft."), btn);
+    parts.push(bar);
+  }
+
+  const cleaned = m.html && settings.blockTrackers ? stripTrackers(m.html) : { html: m.html, count: 0 };
+  const hasRemote = !!cleaned.html && REMOTE_RE.test(cleaned.html);
+  const sender = emailOf(m.from);
+  const senderTrusted = !!sender && (settings.imageSenders || []).includes(sender);
+  const allowRemote = settings.loadRemoteImages || senderTrusted || state.allowImagesFor === `${m.folder}:${m.uid}`;
+  if (hasRemote && !allowRemote) {
+    const bar = el("div", "image-bar");
+    const note = [];
+    if (hasRemote && !allowRemote) note.push("Remote images are hidden to protect your privacy.");
+    bar.append(el("span", null, note.join(" ")));
+    if (hasRemote && !allowRemote) {
+      const once = el("button", "link-btn", "Load images");
+      once.addEventListener("click", () => { state.allowImagesFor = `${m.folder}:${m.uid}`; rerender(); });
+      const always = el("button", "link-btn", "Always from this sender");
+      always.title = sender;
+      always.addEventListener("click", () => {
+        settings.imageSenders = [...new Set([...(settings.imageSenders || []), sender])];
+        saveSettings();
+        rerender();
+      });
+      const btns = el("span", "image-bar-actions");
+      btns.append(once);
+      if (sender) btns.append(always);
+      bar.append(btns);
+    }
+    parts.push(bar);
+  }
+
+  const frame = el("iframe", "body-frame" + (autoHeight ? " auto" : ""));
+  // No scripts can run inside; same-origin only so we can route link clicks to the browser.
+  frame.setAttribute("sandbox", "allow-same-origin");
+  // A second CSP inside the frame blocks remote images/fonts until the user allows them.
+  const csp = allowRemote ? "" : `<meta http-equiv="Content-Security-Policy" content="img-src data:; font-src data:; media-src data:">`;
+  const base = `${csp}<style>body{font-family:"Segoe UI",system-ui,sans-serif;font-size:${Number(settings.fontSize)}px;line-height:1.5;color:#1d1d1f;margin:${autoHeight ? "4px 4px 12px" : "20px 24px"};word-wrap:break-word}img{max-width:100%;height:auto}pre{white-space:pre-wrap;font:inherit}blockquote{border-left:3px solid #c7c7cc;margin:0;padding-left:12px;color:#555}a{color:#0071e3}</style>`;
+  const body = cleaned.html ?? `<pre>${linkify(escapeHtml(m.text || ""))}</pre>`;
+  frame.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8">${base}</head><body>${body}</body></html>`;
+  frame.addEventListener("load", () => {
+    const onLink = (ev) => {
+      const a = ev.target.closest?.("a[href]");
+      if (!a) return;
+      ev.preventDefault();
+      const href = a.getAttribute("href");
+      if (/^mailto:/i.test(href)) openCompose({ to: href.slice(7).split("?")[0] });
+      else if (/^https?:/i.test(href)) openExternal(href);
+    };
+    // Capture phase so nothing inside the mail can swallow or redirect the click.
+    frame.contentDocument?.addEventListener("click", onLink, true);
+    frame.contentDocument?.addEventListener("auxclick", onLink, true);
+    if (autoHeight) {
+      const fit = () => {
+        const doc = frame.contentDocument;
+        if (doc?.documentElement) frame.style.height = Math.max(60, doc.documentElement.scrollHeight) + "px";
+      };
+      fit();
+      for (const img of frame.contentDocument?.images || []) img.addEventListener("load", fit);
+      setTimeout(fit, 300);
+    }
+  });
+  parts.push(frame);
+  return parts;
+}
+
+// Images that only exist to report that you opened the mail: invisible pixels and known tracking hosts.
+const TRACKER_RE = /(\/open(ed)?(\.gif|\.png|\.aspx|\?|\/)|\/track(ing)?\/(open|o)\b|\/wf\/open|pixel(\.gif|\.png|\?|\/)|beacon|\/e\/o\/|\/o\.gif|list-manage\.com\/track|mailtrack\.io|mandrillapp\.com\/track|sendgrid\.net\/wf|hubspotemail\.net|hs-analytics|mixpanel\.com\/track|google-analytics\.com|doubleclick\.net|mailchimp\.com\/track|exacttarget\.com\/open|rs6\.net\/on\.jsp|emltrk\.com|bananatag|yesware|getnotify|streak\.com|mixmax\.com\/api\/track|superhuman\.com\/.*\/track|cirrusinsight|readnotify|pointofmail|spypig|didtheyreadit)/i;
+
+function stripTrackers(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let count = 0;
+  for (const img of [...doc.querySelectorAll("img")]) {
+    const src = img.getAttribute("src") || "";
+    if (!/^(https?:)?\/\//i.test(src)) continue;
+    const w = parseInt(img.getAttribute("width") || img.style.width || "", 10);
+    const h = parseInt(img.getAttribute("height") || img.style.height || "", 10);
+    const tiny = (w <= 2 && h <= 2) || (w <= 1 || h <= 1);
+    const hidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?![.\d])/i.test(img.getAttribute("style") || "");
+    if (tiny || hidden || TRACKER_RE.test(src)) { img.remove(); count++; }
+  }
+  if (!count) return { html, count };
+  return { html: doc.head.innerHTML + doc.body.innerHTML, count };
+}
+
+const REMOTE_RE = /(src|background|srcset)\s*=\s*["']?\s*(https?:)?\/\/|url\(\s*["']?\s*(https?:)?\/\//i;
+
+function linkify(html) {
+  return html.replace(/\bhttps?:\/\/[^\s<]+/g, (u) => `<a href="${u}">${u}</a>`);
+}
+
+// ---------- actions ----------
+
+function folderRole(name) {
+  return state.folders.find((f) => f.name === name)?.role || (name === "INBOX" ? "inbox" : "other");
+}
+function niceName(name) { return NICE_NAMES[name] || name; }
+
+/** Take messages out of the list right away, then do the work on the server (put them back if it fails). */
+async function removeMessages(uids, cmd, extra, doneText) {
+  const folder = state.folder;
+  const p = state.pages.get(folder);
+  if (!p || !uids.length) return;
+  const gone = new Set(uids);
+  const firstIdx = Math.max(0, state.rows.findIndex((r) => r.members.some((m) => gone.has(m.uid))));
+  const before = p.messages, beforeTotal = p.total, beforeResults = state.search.results;
+  p.messages = p.messages.filter((m) => !gone.has(m.uid));
+  p.total -= before.length - p.messages.length;
+  if (state.search.results) state.search.results = state.search.results.filter((m) => !gone.has(m.uid));
+  for (const u of uids) state.details.delete(`${folder}:${u}`);
+  state.multi.clear();
+  renderList();
+  renderFolders();
+  const next = state.rows[Math.min(firstIdx, state.rows.length - 1)];
+  if (next) openRow(next.uid, { noMarkRead: uids.length > 1 }); else { state.selected = null; showEmptyReader(); }
+  try {
+    await invoke(cmd, { folder, uids, ...extra });
+    toast(doneText);
+  } catch (e) {
+    p.messages = before; p.total = beforeTotal;
+    if (beforeResults) state.search.results = beforeResults;
+    if (state.folder === folder) renderList();
+    renderFolders();
+    toast(String(e));
+  }
+  if (folder === "INBOX") reportUnread();
+}
+
+function countText(n) { return n === 1 ? "1 message" : `${n} messages`; }
+
+async function deleteSelected(uids = selectedUids()) {
+  if (!uids.length) return;
+  const inTrash = folderRole(state.folder) === "trash";
+  const what = uids.length > 1 ? `these ${uids.length} messages` : "this message";
+  if (inTrash) {
+    if (!(await askConfirm(`Delete ${what} permanently?`, "They will be removed from iCloud for good. This can't be undone.", "Delete"))) return;
+  } else if (settings.confirmDelete && !(await askConfirm(`Delete ${what}?`, "They will be moved to Trash.", "Delete"))) return;
+  removeMessages(uids, "delete_messages", {}, inTrash ? `Deleted ${countText(uids.length)}` : `Moved ${countText(uids.length)} to Trash`);
+}
+
+function moveSelected(dest, uids = selectedUids()) {
+  if (!uids.length || dest === state.folder) return;
+  removeMessages(uids, "move_messages", { dest }, `Moved ${countText(uids.length)} to ${niceName(dest)}`);
+}
+
+function moveItems(uids) {
+  return state.folders
+    .filter((f) => f.selectable && f.name !== state.folder)
+    .map((f) => ({ label: niceName(f.name), icon: ICONS[f.role] || ICONS.other, action: () => moveSelected(f.name, uids) }));
+}
+
+async function emptyTrash(name = state.folder) {
+  const p = state.pages.get(name);
+  const n = p?.total;
+  const body = (n ? `All ${countText(n)} in Trash` : "Everything in Trash") + " will be removed from iCloud for good. This can't be undone.";
+  if (!(await askConfirm("Empty Trash?", body, "Empty Trash"))) return;
+  const before = p && { messages: p.messages, total: p.total };
+  if (p) { p.messages = []; p.total = 0; }
+  if (state.folder === name) { state.selected = null; state.multi.clear(); renderList(); showEmptyReader(); }
+  try {
+    await invoke("empty_trash");
+    toast("Trash emptied");
+  } catch (e) {
+    if (p && before) { p.messages = before.messages; p.total = before.total; }
+    if (state.folder === name) renderList();
+    toast(String(e));
+  }
+  loadFolder(name);
+}
+
+function setFlagFor(uids, flag, on) {
+  const folder = state.folder;
+  const list = uids.map(summary).filter((s) => s && s[flag] !== on);
+  if (!list.length) return;
+  if (flag === "seen") clearTimeout(openMessage.readTimer);
+  for (const s of list) s[flag] = on;
+  renderList();
+  renderFolders();
+  if (state.multi.size > 1) renderBulkPane();
+  if (folder === "INBOX") reportUnread();
+  invoke("set_flags", { folder, uids: list.map((s) => s.uid), flag, on }).catch((e) => {
+    for (const s of list) s[flag] = !on;
+    if (state.folder === folder) renderList();
+    renderFolders();
+    toast(String(e));
+  });
+}
+
+function setSeen(uid, seen) { setFlagFor([uid], "seen", seen); }
+
+function toggleRead() {
+  const sums = selectedUids().map(summary).filter(Boolean);
+  if (sums.length) setFlagFor(sums.map((s) => s.uid), "seen", sums.some((s) => !s.seen));
+}
+
+function updateReadButton() {}
+
+// ---------- in-app confirm dialog ----------
+
+function askConfirm(title, body, okLabel) {
+  return new Promise((resolve) => {
+    const dlg = $("confirm");
+    $("confirm-title").textContent = title;
+    $("confirm-body").textContent = body;
+    $("confirm-ok").textContent = okLabel;
+    dlg.classList.remove("hidden");
+    $("confirm-ok").focus();
+    const done = (v) => {
+      dlg.classList.add("hidden");
+      $("confirm-ok").onclick = $("confirm-cancel").onclick = dlg.onkeydown = dlg.onclick = null;
+      resolve(v);
+    };
+    $("confirm-ok").onclick = () => done(true);
+    $("confirm-cancel").onclick = () => done(false);
+    dlg.onclick = (ev) => { if (ev.target === dlg) done(false); };
+    dlg.onkeydown = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); done(false); } };
+  });
+}
+
+// ---------- context menu ----------
+
+function closeMenus() { document.querySelectorAll(".ctx-menu").forEach((m) => m.remove()); }
+
+/** items: { label, action, danger, icon, submenu: items[] } or { sep: true } */
+function showMenu(items, x, y, parent = null) {
+  if (!parent) closeMenus();
+  const menu = el("div", "ctx-menu");
+  menu.setAttribute("role", "menu");
+  for (const it of items) {
+    if (it.sep) { menu.append(el("div", "ctx-sep")); continue; }
+    const b = el("button", "ctx-item" + (it.danger ? " danger" : "") + (it.submenu ? " has-sub" : ""));
+    b.type = "button";
+    b.innerHTML = it.icon ? `<svg viewBox="0 0 24 24">${it.icon}</svg>` : "<span class='ctx-icon'></span>";
+    b.append(el("span", "ctx-label", it.label));
+    if (it.submenu) {
+      b.append(el("span", "ctx-arrow", "›"));
+      const open = () => {
+        menu.querySelectorAll(".ctx-item.open").forEach((o) => o.classList.remove("open"));
+        document.querySelectorAll(".ctx-menu.sub").forEach((m) => m.remove());
+        b.classList.add("open");
+        const r = b.getBoundingClientRect();
+        showMenu(it.submenu, r.right + 2, r.top - 5, menu);
+      };
+      b.addEventListener("mouseenter", open);
+      b.addEventListener("click", open);
+    } else {
+      b.addEventListener("mouseenter", () => {
+        if (!parent) document.querySelectorAll(".ctx-menu.sub").forEach((m) => m.remove());
+        menu.querySelectorAll(".ctx-item.open").forEach((o) => o.classList.remove("open"));
+      });
+      b.addEventListener("click", () => { closeMenus(); it.action(); });
+    }
+    menu.append(b);
+  }
+  if (parent) menu.classList.add("sub");
+  if (!items.length) menu.append(el("div", "ctx-empty", "No other mailboxes"));
+  document.body.append(menu);
+  const r = menu.getBoundingClientRect();
+  if (x + r.width > innerWidth - 4) x = parent ? parent.getBoundingClientRect().left - r.width - 2 : innerWidth - r.width - 4;
+  if (y + r.height > innerHeight - 4) y = Math.max(4, innerHeight - r.height - 4);
+  menu.style.left = `${Math.max(4, x)}px`;
+  menu.style.top = `${y}px`;
+  return menu;
+}
+
+document.addEventListener("mousedown", (ev) => { if (!ev.target.closest(".ctx-menu")) closeMenus(); }, true);
+window.addEventListener("blur", closeMenus);
+window.addEventListener("resize", closeMenus);
+$("list").addEventListener("scroll", closeMenus, { passive: true });
+
+// No browser menu (Back, Refresh…) outside text fields
+document.addEventListener("contextmenu", (ev) => {
+  if (!ev.target.closest("input, textarea, [contenteditable=true], .ctx-menu")) ev.preventDefault();
+});
+
+$("list").addEventListener("contextmenu", (ev) => {
+  const row = ev.target.closest(".row");
+  if (!row) return;
+  ev.preventDefault();
+  const uid = Number(row.dataset.uid);
+  if (!state.multi.has(uid)) openRow(uid, { noMarkRead: true });
+  const uids = selectedUids();
+  const sums = uids.map(summary).filter(Boolean);
+  const anyUnread = sums.some((s) => !s.seen);
+  const anyUnflagged = sums.some((s) => !s.flagged);
+  const inTrash = folderRole(state.folder) === "trash";
+  const items = [];
+  if (state.multi.size <= 1) {
+    items.push(
+      { label: "Reply", icon: '<path d="M10 6 4 12l6 6M4 12h10a6 6 0 0 1 6 6"/>', action: () => whenLoaded(uid, () => reply(false)) },
+      { label: "Reply All", icon: '<path d="M12 6 6 12l6 6M8 6 2 12l6 6M6 12h8a6 6 0 0 1 6 6"/>', action: () => whenLoaded(uid, () => reply(true)) },
+      { label: "Forward", icon: '<path d="M14 6l6 6-6 6M20 12H10a6 6 0 0 0-6 6"/>', action: () => whenLoaded(uid, forward) },
+      { sep: true },
+    );
+  }
+  items.push(
+    { label: anyUnread ? "Mark as Read" : "Mark as Unread", icon: anyUnread ? '<circle cx="12" cy="12" r="5"/>' : '<circle cx="12" cy="12" r="5" fill="currentColor"/>', action: () => setFlagFor(uids, "seen", anyUnread) },
+    { label: anyUnflagged ? "Flag" : "Unflag", icon: '<path d="M6 21V4M6 4h11l-2 4 2 4H6"/>', action: () => setFlagFor(uids, "flagged", anyUnflagged) },
+    folderRole(state.folder) === "snoozed"
+      ? { label: "Unsnooze Now", icon: ICONS.snoozed, action: () => unsnoozeUids(uids) }
+      : { label: "Snooze", icon: ICONS.snoozed, submenu: snoozeItems(uids) },
+    { sep: true },
+    { label: "Move to", icon: ICONS.other, submenu: moveItems(uids) },
+    ...(state.multi.size <= 1 && sums[0] ? senderItems(sums[0]) : []),
+    { sep: true },
+    { label: inTrash ? "Delete Permanently" : "Delete", danger: true, icon: '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>', action: () => deleteSelected(uids) },
+  );
+  if (inTrash) items.push({ sep: true }, { label: "Empty Trash", danger: true, action: () => emptyTrash() });
+  showMenu(items, ev.clientX, ev.clientY);
+});
+
+/** Run fn once the message's body is open in the reader (reply/forward need it). */
+async function whenLoaded(uid, fn) {
+  const row = state.rowOf.get(uid);
+  const latest = row ? row.members[0] : summary(uid);
+  if (!latest) return;
+  const d = await loadDetail({ folder: state.folder, summary: latest });
+  if (d) { state.current = d; fn(); }
+}
+
+// ---------- drag and drop onto mailboxes ----------
+
+let drag = null;
+$("list").addEventListener("dragstart", (ev) => {
+  const row = ev.target.closest(".row");
+  if (!row) return;
+  const uid = Number(row.dataset.uid);
+  if (!state.multi.has(uid)) openRow(uid, { noMarkRead: true });
+  const uids = selectedUids();
+  drag = { folder: state.folder, uids };
+  ev.dataTransfer.effectAllowed = "move";
+  ev.dataTransfer.setData("text/plain", "");
+  const ghost = $("drag-ghost");
+  ghost.querySelector("span").textContent = uids.length > 1 ? countText(uids.length) : (summary(uid)?.subject || "(no subject)");
+  ghost.querySelector("b").textContent = uids.length > 1 ? String(uids.length) : "";
+  ghost.querySelector("b").classList.toggle("hidden", uids.length < 2);
+  ev.dataTransfer.setDragImage(ghost, 14, 14);
+  document.body.classList.add("dragging");
+});
+$("list").addEventListener("dragend", () => {
+  drag = null;
+  document.body.classList.remove("dragging");
+  document.querySelectorAll(".folder.drop-target").forEach((f) => f.classList.remove("drop-target"));
+});
+const foldersNav = $("folders");
+foldersNav.addEventListener("dragover", (ev) => {
+  const f = ev.target.closest(".folder");
+  if (!drag || !f || f.dataset.folder === drag.folder) return;
+  ev.preventDefault();
+  ev.dataTransfer.dropEffect = "move";
+  foldersNav.querySelectorAll(".folder.drop-target").forEach((o) => o !== f && o.classList.remove("drop-target"));
+  f.classList.add("drop-target");
+});
+foldersNav.addEventListener("dragleave", (ev) => {
+  const f = ev.target.closest(".folder");
+  if (f && !f.contains(ev.relatedTarget)) f.classList.remove("drop-target");
+});
+foldersNav.addEventListener("drop", (ev) => {
+  const f = ev.target.closest(".folder");
+  if (!drag || !f) return;
+  ev.preventDefault();
+  f.classList.remove("drop-target");
+  const { folder, uids } = drag;
+  if (folder === state.folder) moveSelected(f.dataset.folder, uids);
+});
+
+function textToHtml(t) {
+  return escapeHtml(t || "").replace(/\r?\n/g, "<br>");
+}
+
+function signatureBlock() {
+  const sig = settings.signature.trim();
+  return sig ? `<div><br></div><div class="signature">${textToHtml(sig)}</div>` : "";
+}
+
+function quote(m) {
+  if (!settings.quoteReplies) return "";
+  return `<div><br></div><div>On ${escapeHtml(longDate(m.date))}, ${escapeHtml(m.from)} wrote:</div>` +
+    `<blockquote type="cite" style="margin:0 0 0 .8ex;border-left:2px solid #c7c7cc;padding-left:1ex;color:#555">${textToHtml(m.text)}</blockquote>`;
+}
+
+function reply(all) {
+  const m = state.current;
+  if (!m) return;
+  const mine = myAddresses();
+  const seen = new Set(mine);
+  const pick = (list) => list.filter((a) => { const e = emailOf(a); if (!e || seen.has(e)) return false; seen.add(e); return true; });
+  const to = pick([m.reply_to || m.from]);
+  const cc = all ? pick([...m.to, ...m.cc]) : [];
+  openCompose({
+    title: all ? "Reply All" : "Reply",
+    to: to.join(", "),
+    cc: cc.join(", "),
+    subject: /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject,
+    html: "<div><br></div>" + signatureBlock() + quote(m),
+    inReplyTo: m.message_id || null,
+    references: [...m.references, m.message_id].filter(Boolean),
+    ...fromFor(m),
+  });
+}
+
+function forward() {
+  const m = state.current;
+  if (!m) return;
+  const head = `From: ${m.from}\nDate: ${longDate(m.date)}\nSubject: ${m.subject}\nTo: ${m.to.join(", ")}`;
+  openCompose({
+    title: "Forward",
+    ...fromFor(m),
+    attachSource: m.attachments.length ? { folder: m.folder, uid: m.uid, list: m.attachments } : null,
+    subject: /^fwd?:/i.test(m.subject) ? m.subject : "Fwd: " + m.subject,
+    html: "<div><br></div>" + signatureBlock() +
+      `<div><br></div><div>---------- Forwarded message ----------</div><div>${textToHtml(head)}</div><div><br></div>` +
+      `<blockquote type="cite" style="margin:0 0 0 .8ex;border-left:2px solid #c7c7cc;padding-left:1ex">${textToHtml(m.text)}</blockquote>`,
+  });
+}
+
+/** Opens a message from the Drafts mailbox for editing. */
+function editDraft(m) {
+  openCompose({
+    title: "Draft",
+    to: m.to.join(", "),
+    cc: m.cc.join(", "),
+    subject: m.subject === "(no subject)" ? "" : m.subject,
+    html: m.html ?? textToHtml(m.text),
+    draftId: m.message_id || null,
+    savedOnServer: true,
+    from: emailOf(m.from),
+    attachSource: m.attachments.length ? { folder: m.folder, uid: m.uid, list: m.attachments } : null,
+  });
+}
+
+function isDraftsFolder(name) {
+  return state.folders.some((f) => f.name === name && f.role === "drafts") || name === "Drafts";
+}
+
+document.querySelector(".reader-toolbar").addEventListener("click", (ev) => {
+  const a = ev.target.closest("[data-action]")?.dataset.action;
+  if (a === "delete") deleteSelected();
+  else if (a === "move") {
+    const r = ev.target.closest("[data-action]").getBoundingClientRect();
+    showMenu(moveItems(selectedUids()), r.left, r.bottom + 4);
+  }
+  else if (a === "reply") reply(false);
+  else if (a === "replyAll") reply(true);
+  else if (a === "forward") forward();
+});
+
+$("btn-refresh").addEventListener("click", () => checkMail());
+$("btn-empty-trash").addEventListener("click", () => emptyTrash());
+$("btn-compose").addEventListener("click", () => openCompose({ html: "<div><br></div>" + signatureBlock() }));
+document.addEventListener("click", (ev) => {
+  const a = ev.target.closest("a[data-external]");
+  if (a) { ev.preventDefault(); openExternal(a.href); }
+});
+
+// ---------- compose ----------
+
+let composeCtx = {};
+let autosaveTimer = null;
+const editor = $("c-editor");
+document.execCommand("styleWithCSS", false, true);
+
+function newDraftId() {
+  return `<${crypto.randomUUID()}@halcyon.mail>`;
+}
+
+function openCompose(opts) {
+  composeCtx = { draftId: opts.draftId || newDraftId(), dirty: false, ...opts };
+  $("compose-title").textContent = opts.title || "New Message";
+  $("c-to").value = opts.to || "";
+  $("c-cc").value = opts.cc || "";
+  $("c-bcc").value = opts.bcc || "";
+  $("c-subject").value = opts.subject || "";
+  editor.innerHTML = opts.html || "<div><br></div>";
+  $("bcc-row").classList.toggle("hidden", !opts.bcc);
+  $("compose-error").classList.add("hidden");
+  $("link-row").classList.add("hidden");
+  $("compose").classList.remove("hidden");
+  composeCtx.attachments = opts.attachments ? opts.attachments.slice() : [];
+  renderComposeAttachments();
+  if (opts.attachSource && !opts.attachments) loadSourceAttachments(opts.attachSource);
+  renderFromPicker(opts.from || opts.fromChoice || "", opts.fromExtra || []);
+  if (opts.to) {
+    editor.focus();
+    placeCaretAtStart(editor);
+  } else {
+    $("c-to").focus();
+  }
+  clearInterval(autosaveTimer);
+  autosaveTimer = setInterval(() => { if (composeCtx.dirty) saveDraft(true); }, 20_000);
+}
+
+function placeCaretAtStart(elm) {
+  const r = document.createRange();
+  r.setStart(elm, 0);
+  r.collapse(true);
+  const sel = getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+function hasContent() {
+  return $("c-to").value.trim() || $("c-subject").value.trim() || editor.innerText.trim();
+}
+
+function collectMessage() {
+  return {
+    to: [$("c-to").value],
+    cc: [$("c-cc").value],
+    bcc: [$("c-bcc").value],
+    subject: $("c-subject").value,
+    body: editor.innerText,
+    html: editor.innerHTML,
+    in_reply_to: composeCtx.inReplyTo || null,
+    references: composeCtx.references || [],
+    from_name: settings.fromName || null,
+    from_email: $("c-from").value || settings.fromEmail || null,
+    draft_id: composeCtx.draftId,
+    attachments: (composeCtx.attachments || []).filter((a) => a.data).map(({ filename, content_type, data }) => ({ filename, content_type, data })),
+  };
+}
+
+async function saveDraft(quiet) {
+  const message = collectMessage();
+  composeCtx.dirty = false;
+  try {
+    await invoke("save_draft", { message });
+    composeCtx.savedOnServer = true;
+    const drafts = state.folders.find((f) => f.role === "drafts")?.name || "Drafts";
+    if (state.folder === drafts) loadFolder(drafts); else state.pages.delete(drafts);
+    if (!quiet) toast("Saved to Drafts");
+  } catch (e) {
+    composeCtx.dirty = true;
+    if (!quiet) toast("Couldn't save draft: " + e, 5000);
+  }
+}
+
+function hideCompose() {
+  clearInterval(autosaveTimer);
+  $("compose").classList.add("hidden");
+}
+
+/** Close keeps your work: anything changed is saved to Drafts. */
+function closeCompose() {
+  if (composeCtx.dirty && hasContent()) saveDraft(false);
+  hideCompose();
+}
+
+function discardCompose() {
+  if (composeCtx.savedOnServer) {
+    invoke("delete_draft", { draftId: composeCtx.draftId })
+      .then(() => {
+        const drafts = state.folders.find((f) => f.role === "drafts")?.name || "Drafts";
+        if (state.folder === drafts) loadFolder(drafts); else state.pages.delete(drafts);
+      })
+      .catch((e) => toast(String(e)));
+  }
+  hideCompose();
+  toast("Draft deleted");
+}
+
+$("compose-cancel").addEventListener("click", closeCompose);
+$("compose-discard").addEventListener("click", discardCompose);
+$("compose-save").addEventListener("click", () => saveDraft(false));
+$("btn-bcc").addEventListener("click", () => { $("bcc-row").classList.remove("hidden"); $("c-bcc").focus(); });
+for (const id of ["c-to", "c-cc", "c-bcc", "c-subject"]) $(id).addEventListener("input", () => (composeCtx.dirty = true));
+editor.addEventListener("input", () => (composeCtx.dirty = true));
+
+// Formatting toolbar
+let savedRange = null;
+function saveSelection() {
+  const sel = getSelection();
+  if (sel.rangeCount && editor.contains(sel.anchorNode)) savedRange = sel.getRangeAt(0).cloneRange();
+}
+function restoreSelection() {
+  editor.focus();
+  if (savedRange) {
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(savedRange);
+  }
+}
+editor.addEventListener("keyup", saveSelection);
+editor.addEventListener("mouseup", saveSelection);
+editor.addEventListener("blur", saveSelection);
+
+function format(cmd, value = null) {
+  restoreSelection();
+  document.execCommand(cmd, false, value);
+  composeCtx.dirty = true;
+  saveSelection();
+  updateFormatState();
+}
+
+function updateFormatState() {
+  for (const b of document.querySelectorAll(".fmt-bar [data-cmd]")) {
+    try { b.classList.toggle("on", document.queryCommandState(b.dataset.cmd)); } catch { /* not a state command */ }
+  }
+}
+document.addEventListener("selectionchange", () => { if (document.activeElement === editor) updateFormatState(); });
+
+const fmtBar = document.querySelector(".fmt-bar");
+fmtBar.addEventListener("mousedown", (ev) => { if (ev.target.closest("button")) ev.preventDefault(); }); // keep the selection
+fmtBar.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-cmd]");
+  if (!b) return;
+  const cmd = b.dataset.cmd;
+  if (cmd === "createLink") {
+    saveSelection();
+    $("link-row").classList.remove("hidden");
+    $("link-url").value = "https://";
+    $("link-url").focus();
+    $("link-url").select();
+  } else if (cmd === "formatBlock") {
+    format("formatBlock", b.dataset.value);
+  } else {
+    format(cmd, b.dataset.value || null);
+  }
+});
+$("fmt-size").addEventListener("change", (ev) => { format("fontSize", ev.target.value); ev.target.value = ""; });
+$("fmt-font").addEventListener("change", (ev) => { format("fontName", ev.target.value); ev.target.value = ""; });
+$("fmt-color").addEventListener("input", (ev) => format("foreColor", ev.target.value));
+$("fmt-highlight").addEventListener("input", (ev) => format("hiliteColor", ev.target.value));
+$("link-apply").addEventListener("click", () => {
+  const url = $("link-url").value.trim();
+  $("link-row").classList.add("hidden");
+  if (/^(https?:\/\/|mailto:)/i.test(url)) {
+    restoreSelection();
+    if (getSelection().isCollapsed) document.execCommand("insertHTML", false, `<a href="${escapeHtml(url)}">${escapeHtml(url)}</a>`);
+    else document.execCommand("createLink", false, url);
+    composeCtx.dirty = true;
+  } else {
+    toast("Links must start with https://, http:// or mailto:");
+  }
+});
+$("link-url").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); $("link-apply").click(); }
+  if (ev.key === "Escape") { ev.stopPropagation(); $("link-row").classList.add("hidden"); restoreSelection(); }
+});
+
+// Sending, with undo
+const pendingSends = new Map(); // send id -> compose state, to reopen on undo or failure
+
+$("compose-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const message = collectMessage();
+  if (!message.to[0].trim() && !message.cc[0].trim() && !message.bcc[0].trim()) {
+    $("compose-error").textContent = "Add at least one recipient.";
+    $("compose-error").classList.remove("hidden");
+    return;
+  }
+  if ((composeCtx.attachments || []).some((a) => a.loading)) {
+    $("compose-error").textContent = "Attachments are still loading. Try again in a moment.";
+    $("compose-error").classList.remove("hidden");
+    return;
+  }
+  const total = (composeCtx.attachments || []).reduce((n, a) => n + (a.size || 0), 0);
+  if (total > ICLOUD_ATTACH_LIMIT) {
+    $("compose-error").textContent = `Attachments add up to ${fmtSize(total)}. iCloud Mail accepts up to 20 MB per message.`;
+    $("compose-error").classList.remove("hidden");
+    return;
+  }
+  rememberFrom(message.from_email);
+  const delay = Number(settings.undoSendDelay) || 0;
+  const snapshot = { ...composeCtx, fromChoice: $("c-from").value, from: undefined, to: $("c-to").value, cc: $("c-cc").value, bcc: $("c-bcc").value, subject: $("c-subject").value, html: editor.innerHTML };
+  const btn = $("compose-send");
+  btn.disabled = true;
+  try {
+    const id = await invoke("queue_send", { message, delaySecs: delay });
+    pendingSends.set(id, snapshot);
+    hideCompose();
+    if (delay > 0) showUndo(id, delay);
+    else actionToast("Sending…", null, 0);
+  } catch (e) {
+    $("compose-error").textContent = String(e);
+    $("compose-error").classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function showUndo(id, delay) {
+  let left = delay;
+  const tick = () => actionToast(`Sending in ${left}s`, "Undo", 0, async () => {
+    clearInterval(timer);
+    const snap = pendingSends.get(id);
+    if (await invoke("cancel_send", { id })) {
+      pendingSends.delete(id);
+      hideActionToast();
+      openCompose(snap);
+      composeCtx.dirty = true;
+      toast("Sending cancelled");
+    } else {
+      toast("Too late, the message was already sent");
+    }
+  });
+  tick();
+  const timer = setInterval(() => {
+    left -= 1;
+    if (left <= 0 || !pendingSends.has(id)) { clearInterval(timer); if (pendingSends.has(id)) actionToast("Sending…", null, 0); return; }
+    tick();
+  }, 1000);
+}
+
+window.__TAURI__.event.listen("send-finished", (ev) => {
+  setTimeout(loadSentIndex, 1500);
+  const r = ev.payload;
+  const snap = pendingSends.get(r.id);
+  pendingSends.delete(r.id);
+  hideActionToast();
+  if (r.error) {
+    toast("Message not sent: " + r.error, 7000);
+    if (snap) { openCompose(snap); composeCtx.dirty = true; }
+    return;
+  }
+  if (r.sent_folder) {
+    toast("Message sent");
+    if (state.folder === r.sent_folder) loadFolder(r.sent_folder); else state.pages.delete(r.sent_folder);
+  } else {
+    toast("Message sent, but a copy couldn't be saved to Sent: " + r.save_error, 6000);
+  }
+  const drafts = state.folders.find((f) => f.role === "drafts")?.name || "Drafts";
+  if (state.folder === drafts) loadFolder(drafts); else state.pages.delete(drafts);
+});
+
+// Toast with an action button (used for Undo Send)
+let actionCb = null;
+function actionToast(text, actionLabel, ms, cb) {
+  const t = $("action-toast");
+  $("action-text").textContent = text;
+  $("action-btn").classList.toggle("hidden", !actionLabel);
+  $("action-btn").textContent = actionLabel || "";
+  actionCb = cb || null;
+  t.classList.remove("hidden");
+  clearTimeout(actionToast.timer);
+  if (ms) actionToast.timer = setTimeout(hideActionToast, ms);
+}
+function hideActionToast() { $("action-toast").classList.add("hidden"); }
+$("action-btn").addEventListener("click", () => actionCb && actionCb());
+
+// ---------- keyboard ----------
+
+document.addEventListener("keydown", (ev) => {
+  if (!$("shortcuts").classList.contains("hidden")) {
+    if (ev.key === "Escape" || ev.key === "?") { toggleShortcuts(); ev.preventDefault(); }
+    return;
+  }
+  if (!$("settings").classList.contains("hidden")) {
+    if (ev.key === "Escape") closeSettings();
+    return;
+  }
+  if (ev.ctrlKey && ev.key === ",") { openSettings(); ev.preventDefault(); return; }
+  const composing = !$("compose").classList.contains("hidden");
+  if (composing) {
+    if (ev.key === "Escape") closeCompose();
+    if (ev.key === "Enter" && ev.ctrlKey) $("compose-form").requestSubmit();
+    if (ev.key === "s" && ev.ctrlKey) { ev.preventDefault(); saveDraft(false); }
+    return;
+  }
+  if (!$("confirm").classList.contains("hidden")) return;
+  if (ev.key === "Escape" && document.querySelector(".ctx-menu")) { closeMenus(); return; }
+  if ($("app").classList.contains("hidden") || ev.target.matches("input, textarea")) return;
+  if (ev.ctrlKey && (ev.key === "a" || ev.key === "A")) { selectAll(); ev.preventDefault(); return; }
+  if ((ev.ctrlKey && (ev.key === "f" || ev.key === "F")) || ev.key === "/") { $("search").focus(); $("search").select(); ev.preventDefault(); return; }
+  if (ev.key === "?") { toggleShortcuts(); ev.preventDefault(); return; }
+  if (ev.ctrlKey && /^[1-9]$/.test(ev.key)) {
+    const f = state.folders.filter((x) => x.selectable)[Number(ev.key) - 1];
+    if (f) selectFolder(f.name);
+    ev.preventDefault();
+    return;
+  }
+  if (ev.key === "Escape" && state.multi.size > 1) { openRow(state.selected ?? state.rows[0]?.uid); return; }
+  const idx = state.rows.findIndex((r) => r.uid === state.selected);
+  switch (ev.key) {
+    case "ArrowDown": case "j": case "ArrowUp": case "k": {
+      const step = ev.key === "ArrowDown" || ev.key === "j" ? 1 : -1;
+      const target = state.rows[idx < 0 ? 0 : idx + step];
+      if (target) {
+        if (ev.shiftKey && state.anchor != null) selectRange(state.anchor, target.uid);
+        else openRow(target.uid);
+      }
+      ev.preventDefault(); break;
+    }
+    case "Delete": case "Backspace": deleteSelected(); break;
+    case "r": reply(false); ev.preventDefault(); break;
+    case "R": reply(true); ev.preventDefault(); break;
+    case "f": forward(); ev.preventDefault(); break;
+    case "u": case "U": toggleRead(); break;
+    case "s": {
+      const sums = selectedUids().map(summary).filter(Boolean);
+      if (sums.length) setFlagFor(sums.map((x) => x.uid), "flagged", sums.some((x) => !x.flagged));
+      break;
+    }
+    case "e": {
+      const archive = state.folders.find((f) => f.role === "archive")?.name;
+      if (archive) moveSelected(archive); else toast("No Archive mailbox found");
+      break;
+    }
+    case "z": {
+      const r = $("list").querySelector(".row.selected")?.getBoundingClientRect() || { left: 300, bottom: 120 };
+      if (folderRole(state.folder) !== "snoozed") showMenu(snoozeItems(selectedUids()), r.left + 40, r.bottom);
+      break;
+    }
+    case "m": {
+      const r = $("list").querySelector(".row.selected")?.getBoundingClientRect() || { left: 300, bottom: 120 };
+      showMenu(moveItems(selectedUids()), r.left + 40, r.bottom);
+      break;
+    }
+    case "n": openCompose({ html: "<div><br></div>" + signatureBlock() }); ev.preventDefault(); break;
+    case "F5": checkMail(); ev.preventDefault(); break;
+  }
+});
+
+// ---------- settings sheet ----------
+
+function openSettings() {
+  $("set-email").textContent = state.account?.email || "";
+  for (const input of document.querySelectorAll("#settings [data-key]")) {
+    const v = settings[input.dataset.key];
+    if (input.type === "checkbox") input.checked = !!v;
+    else input.value = v ?? "";
+  }
+  for (const input of document.querySelectorAll("#settings [data-pref]")) input.checked = !!prefs[input.dataset.pref];
+  invoke("get_push_status").then(showPushStatus).catch(() => {});
+  renderRules();
+  renderVipSettings();
+  $("settings").classList.remove("hidden");
+}
+
+function closeSettings() {
+  $("settings").classList.add("hidden");
+  if (state.current) renderMessage(state.current); // text size / images may have changed
+}
+
+$("btn-settings").addEventListener("click", openSettings);
+$("btn-test-notify").addEventListener("click", () =>
+  invoke("test_notification").then(() => toast("Test notification sent")).catch((e) => toast("Notification failed: " + e)));
+$("settings-close").addEventListener("click", closeSettings);
+$("settings").addEventListener("click", (ev) => { if (ev.target.id === "settings") closeSettings(); });
+
+for (const input of document.querySelectorAll("#settings [data-key]")) {
+  input.addEventListener(input.tagName === "SELECT" || input.type === "checkbox" ? "change" : "input", () => {
+    settings[input.dataset.key] = input.type === "checkbox" ? input.checked : input.value;
+    saveSettings();
+  });
+}
+
+for (const input of document.querySelectorAll("#settings [data-pref]")) {
+  input.addEventListener("change", () => savePref(input.dataset.pref, input.checked));
+}
+
+for (const tab of document.querySelectorAll(".settings .tab")) {
+  tab.addEventListener("click", () => {
+    for (const t of document.querySelectorAll(".settings .tab")) t.classList.toggle("active", t === tab);
+    for (const p of document.querySelectorAll(".settings .pane")) p.classList.toggle("hidden", p.dataset.pane !== tab.dataset.tab);
+  });
+}
+
+applySettings();
+loadPrefs().then(boot);
+
+
+// ---------- search ----------
+
+let searchTimer = null;
+function runSearch() {
+  const q = $("search").value.trim();
+  if (state.view === "vip") {
+    state.view = null;
+    state.search.label = "";
+    $("folder-title").textContent = niceName(state.folder);
+    renderFolders();
+  }
+  state.search.query = q;
+  clearTimeout(searchTimer);
+  $("search-clear").classList.toggle("hidden", !q);
+  if (!q) {
+    state.search.results = null;
+    state.search.busy = false;
+    renderList();
+    return;
+  }
+  // Instant results from what's already loaded, then the full search on iCloud.
+  const needle = q.toLowerCase();
+  const local = (state.pages.get(state.folder)?.messages || []).filter((m) =>
+    [m.from, m.to, m.subject].some((f) => (f || "").toLowerCase().includes(needle)));
+  state.search.results = local;
+  state.search.busy = true;
+  renderList();
+  const seq = ++state.search.seq;
+  const folder = state.folder;
+  searchTimer = setTimeout(async () => {
+    try {
+      const found = await invoke("search_messages", { folder, query: q });
+      if (seq !== state.search.seq || folder !== state.folder) return;
+      const byUid = new Map(local.map((m) => [m.uid, m]));
+      for (const m of found) if (!byUid.has(m.uid)) byUid.set(m.uid, m);
+      state.search.results = [...byUid.values()];
+    } catch (e) {
+      if (seq === state.search.seq) toast("Search: " + String(e));
+    }
+    if (seq !== state.search.seq) return;
+    state.search.busy = false;
+    renderList();
+  }, 350);
+}
+
+function clearSearch() {
+  $("search").value = "";
+  runSearch();
+}
+
+$("search").addEventListener("input", runSearch);
+$("search").addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") { ev.stopPropagation(); clearSearch(); $("list").focus(); }
+  if (ev.key === "Enter") { ev.preventDefault(); runSearch(); }
+  if (ev.key === "ArrowDown") { ev.preventDefault(); $("list").focus(); if (state.rows[0]) openRow(state.rows[0].uid); }
+});
+$("search-clear").addEventListener("click", () => { clearSearch(); $("search").focus(); });
+
+// ---------- sort ----------
+
+const CHECK = '<path d="M5 12.5l4.5 4.5L19 7.5"/>';
+$("btn-sort").addEventListener("click", (ev) => {
+  const r = ev.currentTarget.getBoundingClientRect();
+  const items = Object.entries(SORTS).map(([key, [label]]) => ({
+    label, icon: settings.sort === key ? CHECK : "", action: () => { settings.sort = key; saveSettings(); renderList(); },
+  }));
+  items.push({ sep: true }, {
+    label: "Show as Conversations", icon: settings.conversations ? CHECK : "",
+    action: () => { settings.conversations = !settings.conversations; saveSettings(); state.multi.clear(); renderList(); if (state.selected != null) openRow(state.rowOf.get(state.selected)?.uid ?? state.selected, { noMarkRead: true }); },
+  });
+  showMenu(items, r.right - 220, r.bottom + 4);
+});
+
+// ---------- clicking a notification opens the message ----------
+
+window.__TAURI__.event.listen("open-message", async (ev) => {
+  const { folder, uid } = ev.payload;
+  if (!$("compose").classList.contains("hidden")) return; // don't interrupt writing
+  if (state.search.query) clearSearch();
+  if (state.folder !== folder) selectFolder(folder);
+  await loadFolder(folder);
+  const row = state.rowOf.get(uid);
+  if (row) openRow(row.uid); else openMessage(uid);
+  $("list").querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
+});
+
+
+// ---------- keyboard shortcut cheat sheet (?) ----------
+
+function toggleShortcuts() { $("shortcuts").classList.toggle("hidden"); }
+$("shortcuts").addEventListener("click", (ev) => { if (ev.target.id === "shortcuts" || ev.target.closest(".modal-close")) toggleShortcuts(); });
+$("btn-shortcuts").addEventListener("click", () => { closeSettings(); toggleShortcuts(); });
+
+// ---------- resizable panes ----------
+
+function applyPaneSizes() {
+  const app = $("app");
+  app.style.setProperty("--sidebar-w", `${settings.sidebarWidth}px`);
+  app.style.setProperty("--list-w", `${settings.listWidth}px`);
+}
+applyPaneSizes();
+
+// Settings, Compose and dialogs sit over the panes: no resizing behind them.
+const overlayOpen = () => !!document.querySelector(".compose-backdrop:not(.hidden), .modal:not(.hidden)");
+
+for (const handle of document.querySelectorAll(".splitter")) {
+  const key = handle.dataset.split === "sidebar" ? "sidebarWidth" : "listWidth";
+  const limits = key === "sidebarWidth" ? [170, 380] : [260, 720];
+  handle.addEventListener("pointerdown", (ev) => {
+    if (overlayOpen()) return;
+    ev.preventDefault();
+    handle.setPointerCapture(ev.pointerId);
+    const startX = ev.clientX, start = settings[key];
+    document.body.classList.add("resizing");
+    const move = (e) => {
+      const room = innerWidth - 380 - (key === "sidebarWidth" ? settings.listWidth : settings.sidebarWidth);
+      settings[key] = Math.round(Math.min(Math.max(start + e.clientX - startX, limits[0]), Math.min(limits[1], room)));
+      applyPaneSizes();
+    };
+    let done = false;
+    const up = () => {
+      if (done) return;
+      done = true;
+      handle.removeEventListener("pointermove", move);
+      for (const t of ["pointerup", "pointercancel", "lostpointercapture"]) handle.removeEventListener(t, up);
+      window.removeEventListener("blur", up);
+      document.body.classList.remove("resizing");
+      saveSettings();
+    };
+    handle.addEventListener("pointermove", move);
+    // Any way the drag can end must clear "resizing", or the mail stops taking the mouse wheel.
+    for (const t of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(t, up);
+    window.addEventListener("blur", up);
+  });
+  handle.addEventListener("dblclick", () => { if (overlayOpen()) return; settings[key] = DEFAULT_SETTINGS[key]; applyPaneSizes(); saveSettings(); });
+}
+
+$("btn-clear-senders").addEventListener("click", () => {
+  const n = (settings.imageSenders || []).length;
+  settings.imageSenders = [];
+  saveSettings();
+  toast(n ? `Cleared ${n} sender${n === 1 ? "" : "s"}` : "The list is already empty");
+});
+
+
+// ---------- attachments: preview, open, save ----------
+
+const ICLOUD_ATTACH_LIMIT = 20 * 1024 * 1024;
+function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.ceil(n / 1024)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+function fileKind(name, type) {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (/^image\/(png|jpe?g|gif|webp|bmp|avif)$/i.test(type) || ["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"].includes(ext)) return "image";
+  if (type === "application/pdf" || ext === "pdf") return "pdf";
+  if (/^text\/(plain|csv|calendar|x-vcard|vcard)$/i.test(type) || ["txt", "csv", "log", "md", "ics", "vcf", "json"].includes(ext)) return "text";
+  return "other";
+}
+const FILE_ICON = '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>';
+const IMG_ICON = '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-8 8"/>';
+
+function attachmentStrip(m) {
+  const box = el("div", "attachments");
+  m.attachments.forEach((a, i) => {
+    const chip = el("button", "att-chip");
+    chip.type = "button";
+    chip.title = `${a.filename} (${fmtSize(a.size)}). Click to preview, right-click for more`;
+    chip.innerHTML = `<svg viewBox="0 0 24 24">${fileKind(a.filename, a.content_type) === "image" ? IMG_ICON : FILE_ICON}</svg>`;
+    chip.append(el("span", "att-name", a.filename), el("span", "att-size", fmtSize(a.size)));
+    chip.addEventListener("click", () => previewAttachment(m, i));
+    chip.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      showMenu([
+        { label: "Preview", action: () => previewAttachment(m, i) },
+        { label: "Open", action: () => openAttachment(m, i) },
+        { label: "Save to Downloads", action: () => saveAttachments(m, i) },
+      ], ev.clientX, ev.clientY);
+    });
+    box.append(chip);
+  });
+  if (m.attachments.length > 1) {
+    const all = el("button", "link-btn att-all", "Save All");
+    all.type = "button";
+    all.addEventListener("click", () => saveAttachments(m, null));
+    box.append(all);
+  }
+  return box;
+}
+
+async function saveAttachments(m, index) {
+  try {
+    const paths = await invoke("save_attachments", { folder: m.folder, uid: m.uid, index });
+    const text = paths.length === 1 ? `Saved ${paths[0].split(/[\\/]/).pop()} to Downloads` : `Saved ${paths.length} files to Downloads`;
+    actionToast(text, "Show in folder", 6000, () => { hideActionToast(); invoke("reveal_saved", { path: paths[0] }).catch((e) => toast(String(e))); });
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function openAttachment(m, index) {
+  try { await invoke("open_attachment", { folder: m.folder, uid: m.uid, index }); }
+  catch (e) { toast(String(e)); }
+}
+
+let preview = null;
+async function previewAttachment(m, index) {
+  const a = m.attachments[index];
+  preview = { m, index };
+  const box = $("att-preview");
+  $("att-preview-name").textContent = a.filename;
+  $("att-preview-size").textContent = `${fmtSize(a.size)}${m.attachments.length > 1 ? ` · ${index + 1} of ${m.attachments.length}` : ""}`;
+  const body = $("att-preview-body");
+  body.replaceChildren(skeletonLines());
+  box.classList.remove("hidden");
+  const kind = fileKind(a.filename, a.content_type);
+  if (kind === "other") {
+    body.replaceChildren(noPreview(a));
+    return;
+  }
+  try {
+    const d = await invoke("attachment_data", { folder: m.folder, uid: m.uid, index });
+    if (preview?.m !== m || preview.index !== index) return;
+    if (kind === "image") {
+      const img = el("img", "att-img");
+      img.src = `data:${d.content_type.startsWith("image/") ? d.content_type : "image/png"};base64,${d.data}`;
+      img.alt = a.filename;
+      body.replaceChildren(img);
+    } else if (kind === "pdf") {
+      const bytes = Uint8Array.from(atob(d.data), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      const frame = el("iframe", "att-pdf");
+      frame.src = url;
+      body.replaceChildren(frame);
+      preview.url = url;
+    } else {
+      const bytes = Uint8Array.from(atob(d.data), (c) => c.charCodeAt(0));
+      body.replaceChildren(el("pre", "att-text", new TextDecoder().decode(bytes).slice(0, 500_000)));
+    }
+  } catch (e) {
+    body.replaceChildren(noPreview(a, String(e)));
+  }
+}
+function noPreview(a, why) {
+  const box = el("div", "empty");
+  box.innerHTML = `<svg viewBox="0 0 24 24">${FILE_ICON}</svg>`;
+  box.append(el("div", null, why || `No preview for this kind of file.`), el("div", "muted small", "Use Open or Save above."));
+  return box;
+}
+function closePreview() {
+  $("att-preview").classList.add("hidden");
+  if (preview?.url) URL.revokeObjectURL(preview.url);
+  $("att-preview-body").replaceChildren();
+  preview = null;
+}
+$("att-preview").addEventListener("click", (ev) => { if (ev.target.id === "att-preview") closePreview(); });
+$("att-close").addEventListener("click", closePreview);
+$("att-open").addEventListener("click", () => preview && openAttachment(preview.m, preview.index));
+$("att-save").addEventListener("click", () => preview && saveAttachments(preview.m, preview.index));
+document.addEventListener("keydown", (ev) => {
+  if (!preview) return;
+  if (ev.key === "Escape") { closePreview(); ev.stopImmediatePropagation(); }
+  else if (ev.key === "ArrowRight" && preview.index < preview.m.attachments.length - 1) { previewAttachment(preview.m, preview.index + 1); ev.stopImmediatePropagation(); }
+  else if (ev.key === "ArrowLeft" && preview.index > 0) { previewAttachment(preview.m, preview.index - 1); ev.stopImmediatePropagation(); }
+}, true);
+
+// ---------- attachments in the composer: button, drag and drop, forward/draft ----------
+
+function renderComposeAttachments() {
+  const box = $("c-attachments");
+  const list = composeCtx.attachments || [];
+  box.classList.toggle("hidden", !list.length);
+  box.replaceChildren();
+  list.forEach((a, i) => {
+    const chip = el("span", "att-chip in-compose" + (a.loading ? " loading" : ""));
+    chip.innerHTML = `<svg viewBox="0 0 24 24">${fileKind(a.filename, a.content_type) === "image" ? IMG_ICON : FILE_ICON}</svg>`;
+    chip.append(el("span", "att-name", a.filename), el("span", "att-size", a.loading ? "loading…" : fmtSize(a.size)));
+    const x = el("button", "att-remove", "×");
+    x.type = "button";
+    x.title = "Remove";
+    x.addEventListener("click", () => { composeCtx.attachments.splice(i, 1); composeCtx.dirty = true; renderComposeAttachments(); });
+    chip.append(x);
+    box.append(chip);
+  });
+  const total = list.reduce((n, a) => n + (a.size || 0), 0);
+  if (total > ICLOUD_ATTACH_LIMIT) box.append(el("span", "att-warn", `${fmtSize(total)}: over iCloud's 20 MB limit`));
+}
+
+function addFiles(files) {
+  for (const f of files) {
+    const item = { filename: f.name, content_type: f.type || "application/octet-stream", size: f.size, data: null, loading: true };
+    composeCtx.attachments.push(item);
+    const r = new FileReader();
+    r.onload = () => { item.data = String(r.result).split(",")[1] || ""; item.loading = false; composeCtx.dirty = true; renderComposeAttachments(); };
+    r.onerror = () => { composeCtx.attachments.splice(composeCtx.attachments.indexOf(item), 1); toast(`Couldn't read ${f.name}`); renderComposeAttachments(); };
+    r.readAsDataURL(f);
+  }
+  renderComposeAttachments();
+}
+
+async function loadSourceAttachments(src) {
+  const ctx = composeCtx;
+  const items = src.list.map((a) => ({ filename: a.filename, content_type: a.content_type, size: a.size, data: null, loading: true }));
+  ctx.attachments.push(...items);
+  renderComposeAttachments();
+  await Promise.all(items.map(async (item, i) => {
+    try {
+      const d = await invoke("attachment_data", { folder: src.folder, uid: src.uid, index: i });
+      item.data = d.data;
+    } catch (e) {
+      ctx.attachments.splice(ctx.attachments.indexOf(item), 1);
+      toast(String(e));
+    }
+    item.loading = false;
+    if (composeCtx === ctx) renderComposeAttachments();
+  }));
+}
+
+$("btn-attach").addEventListener("click", () => $("c-file").click());
+$("c-file").addEventListener("change", (ev) => { addFiles([...ev.target.files]); ev.target.value = ""; });
+const composeEl = $("compose-form");
+let dragDepth = 0;
+const hasFiles = (ev) => [...(ev.dataTransfer?.types || [])].includes("Files");
+composeEl.addEventListener("dragenter", (ev) => { if (!hasFiles(ev)) return; ev.preventDefault(); dragDepth++; composeEl.classList.add("drop-files"); });
+composeEl.addEventListener("dragover", (ev) => { if (!hasFiles(ev)) return; ev.preventDefault(); ev.dataTransfer.dropEffect = "copy"; });
+composeEl.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; composeEl.classList.remove("drop-files"); } });
+composeEl.addEventListener("drop", (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault();
+  dragDepth = 0;
+  composeEl.classList.remove("drop-files");
+  addFiles([...ev.dataTransfer.files]);
+});
+// Don't let a file dropped anywhere else replace the app with the file.
+window.addEventListener("dragover", (ev) => { if (hasFiles(ev)) ev.preventDefault(); });
+window.addEventListener("drop", (ev) => { if (hasFiles(ev)) ev.preventDefault(); });
+
+// ---------- From address: aliases and Hide My Email ----------
+
+function parseAliases() {
+  return (settings.aliases || "").split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter((x) => /.+@.+\..+/.test(x));
+}
+
+/** Every address that is you: main, Send-from, saved aliases, and addresses you've sent from. */
+function myAddresses() {
+  const out = [];
+  const add = (e) => { e = (e || "").trim().toLowerCase(); if (e && !out.includes(e)) out.push(e); };
+  add(state.account?.email);
+  add(settings.fromEmail);
+  parseAliases().forEach(add);
+  for (const m of sentIndex.msgs || []) add(emailOf(m.from));
+  return out;
+}
+
+/** For a reply or forward: answer from the address the mail was sent to, when it's one of yours. */
+function fromFor(m) {
+  const mine = myAddresses();
+  const recipients = [...m.to, ...m.cc].map(emailOf).filter(Boolean);
+  const hit = recipients.find((r) => mine.includes(r));
+  if (hit) return { from: hit };
+  // Sent to an Apple address that isn't listed yet (a Hide My Email or alias): offer it.
+  const extra = recipients.filter((r) => /@(icloud|me|mac)\.com$|@privaterelay\.appleid\.com$/.test(r));
+  return extra.length ? { fromExtra: extra } : {};
+}
+
+function renderFromPicker(choice, extra) {
+  const sel = $("c-from");
+  const mine = myAddresses();
+  const def = (settings.fromEmail || state.account?.email || "").toLowerCase();
+  const opts = [...mine];
+  for (const e of extra) if (!opts.includes(e)) opts.push(e);
+  sel.replaceChildren();
+  for (const e of opts) {
+    const o = el("option", null, mine.includes(e) ? e : `${e} (this mail was sent to)`);
+    o.value = e;
+    sel.append(o);
+  }
+  sel.value = opts.includes((choice || "").toLowerCase()) ? choice.toLowerCase() : def;
+  $("from-row").classList.toggle("hidden", opts.length < 2);
+}
+
+function rememberFrom(addr) {
+  addr = (addr || "").toLowerCase();
+  if (!addr || myAddresses().includes(addr)) return;
+  settings.aliases = [...parseAliases(), addr].join("\n");
+  saveSettings();
+}
+
+
+// ---------- VIPs ----------
+
+function isVip(addr) {
+  const e = emailOf(addr);
+  return !!e && (prefs.vips || []).includes(e);
+}
+
+async function setVips(list) {
+  try {
+    prefs = await invoke("set_prefs", { prefs: { ...prefs, vips: [...new Set(list.map((x) => x.trim().toLowerCase()).filter(Boolean))] } });
+  } catch (e) { toast(String(e)); }
+  renderFolders();
+  renderList();
+  renderVipSettings();
+}
+
+function toggleVip(addr) {
+  const e = emailOf(addr);
+  if (!e) return;
+  const vips = prefs.vips || [];
+  const on = !vips.includes(e);
+  setVips(on ? [...vips, e] : vips.filter((x) => x !== e));
+  toast(on ? `${displayName(addr)} is now a VIP` : `${displayName(addr)} removed from VIPs`);
+}
+
+function senderItems(m) {
+  const vip = isVip(m.from);
+  return [
+    { label: vip ? "Remove from VIPs" : "Add Sender to VIPs", icon: ICONS.vip, action: () => toggleVip(m.from) },
+    { label: "Create Rule for Sender…", icon: '<path d="M4 6h16M4 12h10M4 18h6"/>', action: () => newRuleFrom(m) },
+  ];
+}
+
+async function showVips() {
+  selectFolder("INBOX");
+  state.view = "vip";
+  state.search.label = "VIPs";
+  state.search.results = [];
+  state.search.busy = true;
+  $("folder-title").textContent = "VIPs";
+  renderFolders();
+  renderList();
+  try {
+    const r = await invoke("vip_messages");
+    if (state.view !== "vip") return;
+    state.search.results = r;
+  } catch (e) { toast(String(e)); }
+  state.search.busy = false;
+  if (state.view === "vip") renderList();
+}
+
+// ---------- when: presets and a date/time picker ----------
+
+function fmtWhen(d) {
+  const today = new Date();
+  const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === today.toDateString()) return `today ${time}`;
+  if (d.toDateString() === tomorrow.toDateString()) return `tomorrow ${time}`;
+  return `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} ${time}`;
+}
+
+function whenPresets() {
+  const now = new Date();
+  const at = (days, h, m = 0) => { const x = new Date(now); x.setDate(x.getDate() + days); x.setHours(h, m, 0, 0); return x; };
+  const list = [["In 1 hour", new Date(now.getTime() + 3600e3)]];
+  if (now.getHours() < 17) list.push(["This evening", at(0, 18)]);
+  list.push(["Tomorrow morning", at(1, 8)]);
+  const toSat = (6 - now.getDay() + 7) % 7 || 7;
+  if (toSat > 1) list.push(["This weekend", at(toSat, 9)]);
+  const toMon = (1 - now.getDay() + 7) % 7 || 7;
+  list.push(["Next week", at(toMon, 8)]);
+  return list;
+}
+
+function whenItems(onPick) {
+  const items = whenPresets().map(([label, d]) => ({ label: `${label} · ${fmtWhen(d)}`, action: () => onPick(d) }));
+  items.push({ sep: true }, { label: "Pick Date & Time…", action: async () => { const d = await askWhen(); if (d) onPick(d); } });
+  return items;
+}
+
+function askWhen() {
+  return new Promise((resolve) => {
+    const dlg = $("when");
+    const input = $("when-input");
+    const d = new Date(Date.now() + 3600e3);
+    d.setMinutes(0, 0, 0);
+    const pad = (n) => String(n).padStart(2, "0");
+    input.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:00`;
+    dlg.classList.remove("hidden");
+    input.focus();
+    const done = (v) => { dlg.classList.add("hidden"); $("when-ok").onclick = $("when-cancel").onclick = dlg.onkeydown = null; resolve(v); };
+    $("when-ok").onclick = () => {
+      const v = new Date(input.value);
+      if (isNaN(v) || v <= new Date()) { input.setCustomValidity("Pick a time in the future"); input.reportValidity(); return; }
+      done(v);
+    };
+    $("when-cancel").onclick = () => done(null);
+    dlg.onkeydown = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); done(null); } if (ev.key === "Enter") $("when-ok").click(); };
+    input.oninput = () => input.setCustomValidity("");
+  });
+}
+
+// ---------- snooze ----------
+
+function snoozeItems(uids) {
+  return whenItems((d) => snoozeUids(uids, d));
+}
+
+function snoozeUids(uids, when) {
+  const items = uids.map(summary).filter(Boolean).map((m) => ({ uid: m.uid, message_id: m.message_id, subject: m.subject, from: m.from }));
+  if (!items.length) return;
+  removeMessages(uids, "snooze", { items, until: Math.floor(when.getTime() / 1000) }, `Snoozed until ${fmtWhen(when)}`);
+}
+
+async function unsnoozeUids(uids) {
+  const sums = uids.map(summary).filter(Boolean);
+  for (const m of sums) {
+    try { await invoke("unsnooze", { messageId: m.message_id }); } catch (e) { toast(String(e)); }
+  }
+  toast(sums.length === 1 ? "Moved back" : `Moved ${sums.length} messages back`);
+  loadFolder(state.folder);
+}
+
+async function loadSchedule() {
+  try {
+    const s = await invoke("get_schedule");
+    state.schedule = { sends: Array.isArray(s?.sends) ? s.sends : [], snoozes: Array.isArray(s?.snoozes) ? s.snoozes : [] };
+  } catch { /* not signed in yet */ }
+  renderFolders();
+  if (folderRole(state.folder) === "snoozed") renderList();
+  if (state.view === "scheduled") renderScheduled();
+}
+window.__TAURI__.event.listen("schedule-changed", () => loadSchedule());
+
+// ---------- send later ----------
+
+$("compose-later").addEventListener("click", (ev) => {
+  const r = ev.currentTarget.getBoundingClientRect();
+  const items = whenItems((d) => sendLater(d));
+  items.unshift({ label: "Send Later", disabled: true, action: () => {} });
+  showMenu(items.slice(1), r.right - 260, r.bottom + 4);
+});
+
+async function sendLater(when) {
+  const message = collectMessage();
+  if (!message.to[0].trim() && !message.cc[0].trim() && !message.bcc[0].trim()) {
+    $("compose-error").textContent = "Add at least one recipient.";
+    $("compose-error").classList.remove("hidden");
+    return;
+  }
+  if ((composeCtx.attachments || []).some((a) => a.loading)) {
+    $("compose-error").textContent = "Attachments are still loading. Try again in a moment.";
+    $("compose-error").classList.remove("hidden");
+    return;
+  }
+  try {
+    const id = await invoke("schedule_send", { message, at: Math.floor(when.getTime() / 1000) });
+    rememberFrom(message.from_email);
+    hideCompose();
+    actionToast(`Scheduled for ${fmtWhen(when)}`, "Undo", 8000, async () => {
+      hideActionToast();
+      const m = await invoke("cancel_scheduled", { id });
+      if (m) reopenScheduled(m);
+    });
+  } catch (e) {
+    $("compose-error").textContent = String(e);
+    $("compose-error").classList.remove("hidden");
+  }
+}
+
+function reopenScheduled(m) {
+  openCompose({
+    title: "Edit Scheduled Message",
+    to: m.to.join(", "), cc: m.cc.join(", "), bcc: m.bcc.join(", "),
+    subject: m.subject, html: m.html || textToHtml(m.body),
+    inReplyTo: m.in_reply_to, references: m.references,
+    from: m.from_email || "",
+    attachments: (m.attachments || []).map((a) => ({ ...a, size: Math.floor((a.data.length * 3) / 4) })),
+  });
+  composeCtx.dirty = true;
+}
+
+function showScheduled() {
+  state.view = "scheduled";
+  state.selected = null;
+  state.multi.clear();
+  markSelectedRow();
+  renderFolders();
+  renderScheduled();
+}
+
+function renderScheduled() {
+  const box = el("div", "sched");
+  box.append(el("div", "sched-title", "Scheduled to send"));
+  const sends = state.schedule.sends.slice().sort((a, b) => a.at - b.at);
+  if (!sends.length) box.append(el("div", "muted", "Nothing is scheduled."));
+  for (const x of sends) {
+    const card = el("div", "sched-card");
+    const meta = el("div", "sched-meta");
+    meta.append(el("div", "subject", x.subject || "(no subject)"), el("div", "muted small", `To ${x.to || "(no recipients)"}`), el("div", "sched-when", fmtWhen(new Date(x.at * 1000))));
+    const actions = el("div", "sched-actions");
+    const btn = (label, cls, fn) => { const b = el("button", "bulk-btn " + cls, label); b.type = "button"; b.addEventListener("click", fn); actions.append(b); };
+    btn("Send Now", "", () => invoke("send_scheduled_now", { id: x.id }).then(() => toast("Sending…")).catch((e) => toast(String(e))));
+    btn("Edit", "", async () => { const m = await invoke("cancel_scheduled", { id: x.id }); if (m) reopenScheduled(m); });
+    btn("Cancel", "danger", async () => {
+      if (!(await askConfirm("Cancel this scheduled message?", "It won't be sent, and it won't be kept as a draft.", "Cancel Message"))) return;
+      await invoke("cancel_scheduled", { id: x.id });
+    });
+    card.append(meta, actions);
+    box.append(card);
+  }
+  box.append(el("div", "muted small", "Halcyon Mail sends these at the set time while it's running (also in the tray)."));
+  $("reader").replaceChildren(box);
+}
+
+// ---------- rules (Settings › Rules) ----------
+
+const RULE_FIELDS = [["from", "From"], ["to", "To"], ["subject", "Subject"]];
+const RULE_ACTIONS = [["move", "Move to"], ["read", "Mark as read"], ["flag", "Flag"]];
+
+function selectEl(options, value) {
+  const sel = el("select");
+  for (const [v, label] of options) { const o = el("option", null, label); o.value = v; sel.append(o); }
+  sel.value = value;
+  return sel;
+}
+
+let rulesTimer = null;
+function saveRules(rules) {
+  prefs = { ...prefs, rules };
+  clearTimeout(rulesTimer);
+  rulesTimer = setTimeout(() => invoke("set_prefs", { prefs }).then((p) => (prefs = p)).catch((e) => toast(String(e))), 400);
+}
+
+function renderRules() {
+  const box = $("rules-list");
+  box.replaceChildren();
+  const rules = (prefs.rules || []).map((r) => ({ enabled: true, ...r }));
+  const folders = state.folders.filter((f) => f.selectable && f.role !== "inbox").map((f) => [f.name, niceName(f.name)]);
+  rules.forEach((r, i) => {
+    const row = el("div", "rule");
+    const on = el("input"); on.type = "checkbox"; on.className = "switch small"; on.checked = r.enabled !== false; on.title = "On / off";
+    const field = selectEl(RULE_FIELDS, r.field || "from");
+    const text = el("input"); text.type = "text"; text.placeholder = "text or address"; text.value = r.contains || "";
+    const action = selectEl(RULE_ACTIONS, r.action || "move");
+    const folder = selectEl(folders, r.folder || folders[0]?.[0] || "");
+    folder.classList.toggle("hidden", action.value !== "move");
+    const del = el("button", "icon-btn"); del.type = "button"; del.title = "Delete rule";
+    del.innerHTML = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+    const update = () => {
+      rules[i] = { enabled: on.checked, field: field.value, contains: text.value, action: action.value, folder: action.value === "move" ? folder.value : "" };
+      folder.classList.toggle("hidden", action.value !== "move");
+      saveRules(rules);
+    };
+    for (const c of [on, field, action, folder]) c.addEventListener("change", update);
+    text.addEventListener("input", update);
+    del.addEventListener("click", () => { rules.splice(i, 1); saveRules(rules); renderRules(); });
+    const l1 = el("div", "rule-line"), l2 = el("div", "rule-line then");
+    l1.append(on, el("span", "muted", "If"), field, el("span", "muted", "contains"), text, del);
+    l2.append(el("span", "muted", "then"), action, folder);
+    row.append(l1, l2);
+    box.append(row);
+  });
+  if (!rules.length) box.append(el("div", "muted small", "No rules yet. Rules run on new mail in your Inbox, also while the window is closed."));
+}
+
+function newRuleFrom(m) {
+  const rules = [...(prefs.rules || []), { enabled: true, field: "from", contains: emailOf(m.from), action: "move", folder: state.folders.find((f) => f.role === "archive")?.name || "" }];
+  saveRules(rules);
+  openSettings();
+  document.querySelector('.settings .tab[data-tab="rules"]').click();
+}
+
+function renderVipSettings() {
+  const box = $("vip-list");
+  if (!box) return;
+  box.replaceChildren();
+  for (const v of prefs.vips || []) {
+    const chip = el("span", "att-chip in-compose");
+    chip.append(el("span", "vip-star", "★"), el("span", "att-name", v));
+    const x = el("button", "att-remove", "×"); x.type = "button"; x.title = "Remove";
+    x.addEventListener("click", () => setVips((prefs.vips || []).filter((y) => y !== v)));
+    chip.append(x);
+    box.append(chip);
+  }
+  if (!(prefs.vips || []).length) box.append(el("span", "muted small", "No VIPs yet. Right-click a message and choose Add Sender to VIPs."));
+}
+
+$("rule-add").addEventListener("click", () => {
+  saveRules([...(prefs.rules || []), { enabled: true, field: "from", contains: "", action: "move", folder: state.folders.find((f) => f.role === "archive")?.name || "" }]);
+  renderRules();
+  $("rules-list").querySelector(".rule:last-child input[type=text]")?.focus();
+});
+$("rule-run").addEventListener("click", async () => {
+  clearTimeout(rulesTimer);
+  try {
+    prefs = await invoke("set_prefs", { prefs });
+    const n = await invoke("run_rules");
+    toast(n ? `Rules handled ${n} message${n === 1 ? "" : "s"}` : "No messages matched");
+  } catch (e) { toast(String(e)); }
+});
+$("vip-add").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
+  ev.preventDefault();
+  const v = ev.target.value.trim().toLowerCase();
+  if (/.+@.+\..+/.test(v)) { setVips([...(prefs.vips || []), v]); ev.target.value = ""; }
+  else toast("Type an email address");
+});
+
+// Safety net: if a panel drag ever ends without us hearing about it, the next wheel or click clears it.
+for (const t of ["wheel", "pointerdown"]) {
+  document.addEventListener(t, (ev) => {
+    if (document.body.classList.contains("resizing") && !ev.target.closest?.(".splitter")) document.body.classList.remove("resizing");
+  }, { passive: true, capture: true });
+}
+
+
+// ---------- offline ----------
+
+function setOffline(off) {
+  state.offline = off;
+  $("offline-bar").classList.toggle("hidden", !off);
+}
+window.__TAURI__.event.listen("net-status", (ev) => {
+  const online = !!ev.payload;
+  const was = state.offline;
+  setOffline(!online);
+  if (online && was) { toast("Back online"); checkMail(); }
+});
+
+$("btn-clear-cache").addEventListener("click", async () => {
+  if (!(await askConfirm("Clear saved mail?", "Mail saved on this PC for offline reading is removed. Nothing changes in your iCloud mailbox.", "Clear"))) return;
+  try { await invoke("clear_offline_cache"); toast("Saved mail cleared"); } catch (e) { toast(String(e)); }
+});
+
+// ---------- contacts and address autocomplete ----------
+
+const contactsState = { icloud: [], error: null, age: null };
+
+async function loadContacts() {
+  try {
+    const v = await invoke("contacts");
+    if (v && Array.isArray(v.contacts)) {
+      contactsState.icloud = v.contacts;
+      contactsState.error = v.error || null;
+      contactsState.age = v.age ?? null;
+    }
+  } catch { /* not signed in */ }
+  renderContactsStatus();
+}
+window.__TAURI__.event.listen("contacts-changed", () => loadContacts());
+
+function renderContactsStatus() {
+  const el = $("contacts-status");
+  if (!el) return;
+  const n = contactsState.icloud.length;
+  el.textContent = contactsState.error && !n
+    ? `Couldn't read iCloud Contacts: ${contactsState.error} Suggestions still come from people you've emailed.`
+    : n ? `${n} contact${n === 1 ? "" : "s"} from iCloud, plus people you've emailed.` : "Suggestions come from iCloud Contacts and people you've emailed.";
+}
+
+$("btn-refresh-contacts").addEventListener("click", async (ev) => {
+  const b = ev.currentTarget;
+  b.disabled = true;
+  try {
+    const n = await invoke("refresh_contacts");
+    toast(`Loaded ${n} contact${n === 1 ? "" : "s"} from iCloud`);
+  } catch (e) {
+    contactsState.error = String(e);
+    toast(String(e));
+  }
+  b.disabled = false;
+  loadContacts();
+});
+
+/** Everyone we could suggest: iCloud contacts first, then people from mail you've sent and received. */
+function contactPool() {
+  const seen = new Map();
+  const add = (name, email, weight) => {
+    email = (email || "").trim().toLowerCase();
+    if (!email.includes("@") || /no-?reply|mailer-daemon|notifications?@/i.test(email)) return;
+    const cur = seen.get(email);
+    if (cur) { cur.weight += weight; if (!cur.name && name) cur.name = name; return; }
+    seen.set(email, { name: name || "", email, weight });
+  };
+  for (const c of contactsState.icloud) add(c.name, c.email, 5);
+  const addrList = (s) => (s || "").split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map((x) => x.trim()).filter(Boolean);
+  for (const m of sentIndex.msgs || []) for (const a of addrList(m.to)) add(displayName(a) === a ? "" : displayName(a), emailOf(a), 3);
+  for (const p of state.pages.values()) for (const m of p.messages) add(displayName(m.from) === m.from ? "" : displayName(m.from), emailOf(m.from), 1);
+  const mine = new Set(myAddresses().map((a) => a.toLowerCase()));
+  return [...seen.values()].filter((c) => !mine.has(c.email));
+}
+
+function suggest(query, exclude) {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const scored = [];
+  for (const c of contactPool()) {
+    if (exclude.has(c.email)) continue;
+    const name = c.name.toLowerCase();
+    let score = 0;
+    if (c.email.startsWith(q)) score = 3;
+    else if (name.startsWith(q) || name.split(/\s+/).some((w) => w.startsWith(q))) score = 3;
+    else if (c.email.includes(q) || name.includes(q)) score = 1;
+    if (score) scored.push([score * 100 + Math.min(c.weight, 99), c]);
+  }
+  return scored.sort((a, b) => b[0] - a[0]).slice(0, 8).map((x) => x[1]);
+}
+
+function formatContact(c) {
+  if (!c.name) return c.email;
+  const n = /[",;<>@()]/.test(c.name) ? `"${c.name.replace(/"/g, "")}"` : c.name;
+  return `${n} <${c.email}>`;
+}
+
+const ac = { box: null, input: null, items: [], index: 0 };
+
+function closeAutocomplete() {
+  ac.box?.remove();
+  ac.box = null;
+  ac.items = [];
+}
+
+function renderAutocomplete(input) {
+  const v = input.value;
+  const caret = input.selectionStart ?? v.length;
+  const start = v.lastIndexOf(",", caret - 1) + 1;
+  const token = v.slice(start, caret).trim();
+  const exclude = new Set(v.split(",").map((x) => emailOf(x)).filter(Boolean));
+  const items = token.length >= 1 ? suggest(token, exclude) : [];
+  if (!items.length) { closeAutocomplete(); return; }
+  ac.input = input;
+  ac.items = items;
+  ac.index = 0;
+  ac.range = [start, caret];
+  if (!ac.box) {
+    ac.box = el("div", "ac-box");
+    document.body.append(ac.box);
+  }
+  const r = input.getBoundingClientRect();
+  ac.box.style.left = r.left + "px";
+  ac.box.style.top = r.bottom + 4 + "px";
+  ac.box.style.width = Math.max(300, r.width) + "px";
+  ac.box.replaceChildren();
+  items.forEach((c, i) => {
+    const row = el("div", "ac-item" + (i === ac.index ? " active" : ""));
+    const av = avatar(c.name ? `${c.name} <${c.email}>` : c.email);
+    av.classList.add("small");
+    const text = el("div", "ac-text");
+    text.append(el("div", "ac-name", c.name || c.email), el("div", "ac-email", c.name ? c.email : ""));
+    row.append(av, text);
+    row.addEventListener("mousedown", (ev) => { ev.preventDefault(); pickSuggestion(i); });
+    ac.box.append(row);
+  });
+}
+
+function pickSuggestion(i) {
+  const c = ac.items[i];
+  const input = ac.input;
+  if (!c || !input) return;
+  const v = input.value;
+  const [start, end] = ac.range;
+  const before = v.slice(0, start).replace(/\s*$/, "");
+  const after = v.slice(end).replace(/^[^,]*,?\s*/, "");
+  const insert = (before ? before + " " : "") + formatContact(c) + ", ";
+  input.value = insert + after;
+  const pos = insert.length;
+  input.setSelectionRange(pos, pos);
+  closeAutocomplete();
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  closeAutocomplete();
+}
+
+for (const id of ["c-to", "c-cc", "c-bcc"]) {
+  const input = $(id);
+  input.setAttribute("autocomplete", "off");
+  input.addEventListener("input", (ev) => { if (ev.isTrusted) renderAutocomplete(input); });
+  input.addEventListener("blur", () => setTimeout(closeAutocomplete, 100));
+  input.addEventListener("keydown", (ev) => {
+    if (!ac.box || ac.input !== input) return;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      ac.index = (ac.index + (ev.key === "ArrowDown" ? 1 : -1) + ac.items.length) % ac.items.length;
+      [...ac.box.children].forEach((row, i) => row.classList.toggle("active", i === ac.index));
+    } else if (ev.key === "Enter" || ev.key === "Tab" || (ev.key === "," && ac.items.length)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pickSuggestion(ac.index);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeAutocomplete();
+    }
+  });
+}

@@ -1,0 +1,884 @@
+use std::collections::HashMap;
+mod automation;
+mod offline;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use mail_core::watch::{WatchEvent, watch_inbox};
+use mail_core::{Account, Folder, ImapClient, MessageDetail, MessagePage, OutgoingMessage, secrets, smtp};
+use serde::{Deserialize, Serialize};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
+#[cfg(not(windows))]
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+use tokio::sync::RwLock;
+use tauri::async_runtime::JoinHandle;
+
+const PAGE_SIZE: u32 = 50;
+/// Passed by Windows at login (see autostart) so the app starts quietly in the tray.
+const HIDDEN_ARG: &str = "--hidden";
+
+/// Errors cross the IPC boundary as plain strings.
+type CmdResult<T> = Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    format!("{e:#}")
+}
+
+/// App-level preferences that Rust needs even when no window is open.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+struct Prefs {
+    /// Closing the window keeps the app running (tray + notifications).
+    run_in_background: bool,
+    show_tray_icon: bool,
+    notifications: bool,
+    /// Play the Windows mail sound with new-mail notifications.
+    notification_sound: bool,
+    start_with_windows: bool,
+    /// Senders you marked as VIP (lowercase addresses).
+    vips: Vec<String>,
+    /// Only notify for mail from VIPs.
+    vip_only: bool,
+    /// Rules applied to new Inbox mail.
+    rules: Vec<automation::Rule>,
+    /// Keep the folder list, newest messages and read mail on this PC for offline use.
+    offline_cache: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true }
+    }
+}
+
+#[derive(Default)]
+struct AppState {
+    client: RwLock<Option<Arc<ImapClient>>>,
+    watcher: StdMutex<Option<JoinHandle<()>>>,
+    prefs: StdMutex<Prefs>,
+    tray: StdMutex<Option<TrayIcon>>,
+    /// Last known push status, so a window opened later can show it.
+    push_status: StdMutex<String>,
+    /// Serializes changes to schedule.json.
+    schedule_lock: StdMutex<()>,
+    /// Messages waiting out the undo-send delay, by send id.
+    pending_sends: StdMutex<HashMap<String, JoinHandle<()>>>,
+}
+
+/// What we keep on disk. The password lives in Windows Credential Manager, never here.
+#[derive(Serialize, Deserialize, Clone)]
+struct SavedAccount {
+    email: String,
+    display_name: String,
+}
+
+fn config_file(app: &AppHandle, name: &str) -> CmdResult<PathBuf> {
+    let dir = app.path().app_config_dir().map_err(err)?;
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    Ok(dir.join(name))
+}
+
+fn load_prefs(app: &AppHandle) -> Prefs {
+    config_file(app, "prefs.json")
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+async fn client(state: &State<'_, AppState>) -> CmdResult<Arc<ImapClient>> {
+    state.client.read().await.clone().ok_or_else(|| "Not signed in".to_string())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn window_is_active(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn set_push_status(app: &AppHandle, status: &str) {
+    *app.state::<AppState>().push_status.lock().unwrap() = status.to_string();
+    let _ = app.emit("push-status", status);
+}
+
+/// Starts (or restarts) the IMAP IDLE watcher for the signed-in account.
+fn start_watcher(app: &AppHandle, account: Account) {
+    let state = app.state::<AppState>();
+    let handle = app.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        watch_inbox(account, move |event| match event {
+            WatchEvent::Connected => set_push_status(&handle, "connected"),
+            WatchEvent::Disconnected(e) => {
+                eprintln!("push connection lost: {e}");
+                set_push_status(&handle, "reconnecting");
+            }
+            WatchEvent::Changed => {
+                let _ = handle.emit("inbox-changed", ());
+            }
+            WatchEvent::NewMail(msgs) => {
+                let handle2 = handle.clone();
+                tauri::async_runtime::spawn(async move { on_new_mail(handle2, msgs).await });
+            }
+        })
+        .await
+    });
+    let mut slot = state.watcher.lock().unwrap();
+    if let Some(old) = slot.replace(task) {
+        old.abort();
+    }
+}
+
+/// New Inbox mail: run the rules, then notify (only for VIPs if that's set).
+async fn on_new_mail(handle: AppHandle, msgs: Vec<mail_core::MessageSummary>) {
+    let (rules, vips, vip_only) = {
+        let state = handle.state::<AppState>();
+        let p = state.prefs.lock().unwrap();
+        (p.rules.clone(), p.vips.clone(), p.vip_only)
+    };
+    let client = handle.state::<AppState>().client.read().await.clone();
+    let mut msgs = msgs;
+    if let Some(c) = client {
+        if rules.iter().any(|r| r.enabled) {
+            let quiet = automation::apply_rules(&c, &rules, "INBOX", &msgs).await;
+            msgs.retain(|m| !quiet.contains(&m.uid));
+        }
+    }
+    if vip_only {
+        msgs.retain(|m| automation::is_vip(&vips, m));
+    }
+    let _ = handle.emit("inbox-changed", ());
+    if msgs.is_empty() {
+        return;
+    }
+    {
+        {
+                let wants = handle.state::<AppState>().prefs.lock().unwrap().notifications;
+                if wants && !window_is_active(&handle) {
+                    let sender = |m: &mail_core::MessageSummary| {
+                        m.from.split('<').next().unwrap_or(&m.from).trim().trim_matches('"').to_string()
+                    };
+                    let (title, body) = if msgs.len() == 1 {
+                        (sender(&msgs[0]), msgs[0].subject.clone())
+                    } else {
+                        (
+                            format!("{} new messages", msgs.len()),
+                            msgs.iter().take(3).map(sender).collect::<Vec<_>>().join(", "),
+                        )
+                    };
+                    let target = msgs.first().map(|m| OpenTarget { folder: "INBOX".into(), uid: m.uid });
+                    notify(&handle, &title, &body, target);
+                }
+        }
+    }
+}
+
+fn stop_watcher(app: &AppHandle) {
+    if let Some(t) = app.state::<AppState>().watcher.lock().unwrap().take() {
+        t.abort();
+    }
+    set_push_status(app, "off");
+}
+
+/// Restores the saved account on start-up. Returns None when the user must sign in.
+#[tauri::command]
+async fn restore_session(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<SavedAccount>> {
+    if let Some(c) = state.client.read().await.as_ref() {
+        // Already running (window reopened from the tray).
+        let a = c.account();
+        return Ok(Some(SavedAccount { email: a.email.clone(), display_name: a.display_name.clone() }));
+    }
+    let path = config_file(&app, "account.json")?;
+    let Ok(bytes) = std::fs::read(&path) else { return Ok(None) };
+    let saved: SavedAccount = serde_json::from_slice(&bytes).map_err(err)?;
+    let Some(password) = secrets::load_password(&saved.email).map_err(err)? else {
+        return Ok(None);
+    };
+    let account = Account { email: saved.email.clone(), display_name: saved.display_name.clone(), password };
+    start_watcher(&app, account.clone());
+    *state.client.write().await = Some(Arc::new(ImapClient::new(account)));
+    Ok(Some(saved))
+}
+
+#[tauri::command]
+async fn sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    email: String,
+    display_name: String,
+    password: String,
+) -> CmdResult<SavedAccount> {
+    let email = email.trim().to_string();
+    let password: String = password.chars().filter(|c| !c.is_whitespace()).collect();
+    let display_name = if display_name.trim().is_empty() {
+        email.split('@').next().unwrap_or_default().to_string()
+    } else {
+        display_name.trim().to_string()
+    };
+    let account = Account { email: email.clone(), display_name: display_name.clone(), password: password.clone() };
+    let client = ImapClient::new(account.clone());
+    client.check_login().await.map_err(err)?;
+    secrets::save_password(&email, &password).map_err(err)?;
+    let saved = SavedAccount { email, display_name };
+    std::fs::write(config_file(&app, "account.json")?, serde_json::to_vec_pretty(&saved).map_err(err)?).map_err(err)?;
+    *state.client.write().await = Some(Arc::new(client));
+    start_watcher(&app, account);
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    stop_watcher(&app);
+    if let Some(c) = state.client.write().await.take() {
+        offline::clear(&app, &c.account().email);
+        c.logout().await;
+        secrets::delete_password(&c.account().email).map_err(err)?;
+    }
+    let _ = std::fs::remove_file(config_file(&app, "account.json")?);
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_folders(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Vec<Folder>> {
+    match client(&state).await?.folders().await {
+        Ok(f) => {
+            offline::save_folders(&app, &f).await;
+            Ok(f)
+        }
+        Err(e) => match offline::load_folders(&app).await {
+            Some(f) => {
+                offline::set_online(&app, false);
+                Ok(f)
+            }
+            None => Err(err(e)),
+        },
+    }
+}
+
+#[tauri::command]
+async fn list_messages(app: AppHandle, state: State<'_, AppState>, folder: String, page: u32) -> CmdResult<MessagePage> {
+    match client(&state).await?.list_messages(&folder, page, PAGE_SIZE).await {
+        Ok(p) => {
+            offline::save_list(&app, &p).await;
+            Ok(p)
+        }
+        Err(e) => match (page, offline::load_list(&app, &folder).await) {
+            (0, Some(p)) => {
+                offline::set_online(&app, false);
+                Ok(p)
+            }
+            _ => Err(err(e)),
+        },
+    }
+}
+
+#[tauri::command]
+async fn get_message(app: AppHandle, state: State<'_, AppState>, folder: String, uid: u32) -> CmdResult<MessageDetail> {
+    match client(&state).await?.get_message(&folder, uid).await {
+        Ok(d) => {
+            offline::set_online(&app, true);
+            offline::save_bodies(&app, vec![d.clone()]).await;
+            Ok(d)
+        }
+        Err(e) => match offline::load_body(&app, &folder, uid).await {
+            Some(d) => {
+                offline::set_online(&app, false);
+                Ok(d)
+            }
+            None => Err(err(e)),
+        },
+    }
+}
+
+#[tauri::command]
+async fn set_seen(state: State<'_, AppState>, folder: String, uid: u32, seen: bool) -> CmdResult<()> {
+    client(&state).await?.set_seen(&folder, uid, seen).await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_message(state: State<'_, AppState>, folder: String, uid: u32) -> CmdResult<()> {
+    client(&state).await?.delete(&folder, uid).await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_flags(state: State<'_, AppState>, folder: String, uids: Vec<u32>, flag: String, on: bool) -> CmdResult<()> {
+    let flag = match flag.as_str() {
+        "seen" => "\\Seen",
+        "flagged" => "\\Flagged",
+        _ => return Err("unknown flag".into()),
+    };
+    client(&state).await?.set_flag(&folder, &uids, flag, on).await.map_err(err)
+}
+
+#[tauri::command]
+async fn search_messages(state: State<'_, AppState>, folder: String, query: String) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    client(&state).await?.search(&folder, &query, 200).await.map_err(err)
+}
+
+#[tauri::command]
+async fn related_messages(state: State<'_, AppState>, folder: String, message_ids: Vec<String>) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    client(&state).await?.related(&folder, &message_ids).await.map_err(err)
+}
+
+#[derive(Serialize)]
+struct AttachmentPayload {
+    filename: String,
+    content_type: String,
+    /// base64
+    data: String,
+}
+
+const MAX_INLINE_ATTACHMENT: usize = 30 * 1024 * 1024;
+
+/// Attachment bytes for previews and for forwarding / editing drafts.
+#[tauri::command]
+async fn attachment_data(state: State<'_, AppState>, folder: String, uid: u32, index: usize) -> CmdResult<AttachmentPayload> {
+    use base64::Engine;
+    let a = client(&state).await?.attachment(&folder, uid, index).await.map_err(err)?;
+    if a.data.len() > MAX_INLINE_ATTACHMENT {
+        return Err(format!("{} is too large to open here; use Save instead", a.filename));
+    }
+    Ok(AttachmentPayload {
+        filename: a.filename,
+        content_type: a.content_type,
+        data: base64::engine::general_purpose::STANDARD.encode(&a.data),
+    })
+}
+
+/// A path in `dir` for `name` that doesn't overwrite anything ("file (2).pdf").
+fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+/// Saves attachments to the Downloads folder. `index` None saves all of them.
+#[tauri::command]
+async fn save_attachments(app: AppHandle, state: State<'_, AppState>, folder: String, uid: u32, index: Option<usize>) -> CmdResult<Vec<String>> {
+    let c = client(&state).await?;
+    let list = match index {
+        Some(i) => vec![c.attachment(&folder, uid, i).await.map_err(err)?],
+        None => c.attachments(&folder, uid).await.map_err(err)?,
+    };
+    let dir = app.path().download_dir().map_err(err)?;
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let mut saved = Vec::new();
+    for a in list {
+        let path = unique_path(&dir, &a.filename);
+        std::fs::write(&path, &a.data).map_err(err)?;
+        saved.push(path.display().to_string());
+    }
+    Ok(saved)
+}
+
+/// Shows a saved attachment in File Explorer (only files in Downloads).
+#[tauri::command]
+fn reveal_saved(app: AppHandle, path: String) -> CmdResult<()> {
+    let dir = app.path().download_dir().map_err(err)?;
+    let p = std::path::PathBuf::from(&path);
+    if p.parent() != Some(dir.as_path()) {
+        return Err("Not a saved attachment".into());
+    }
+    app.opener().reveal_item_in_dir(p).map_err(err)
+}
+
+/// File types that can run code; these are never opened directly from a mail.
+const RISKY_EXT: &[&str] = &[
+    "exe", "com", "bat", "cmd", "msi", "msix", "appx", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+    "scr", "pif", "cpl", "jar", "lnk", "reg", "dll", "sys", "iso", "img", "vhd", "vhdx", "url", "scf", "inf", "chm",
+    "html", "htm", "svg", "xml", "docm", "xlsm", "pptm", "one",
+];
+
+/// Opens an attachment with its default app (from a private temp folder).
+#[tauri::command]
+async fn open_attachment(app: AppHandle, state: State<'_, AppState>, folder: String, uid: u32, index: usize) -> CmdResult<()> {
+    let a = client(&state).await?.attachment(&folder, uid, index).await.map_err(err)?;
+    let ext = a.filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if !a.filename.contains('.') || RISKY_EXT.contains(&ext.as_str()) {
+        return Err(format!("For your safety, {} can't be opened from here. Save it and scan it first.", a.filename));
+    }
+    let dir = app.path().app_cache_dir().map_err(err)?.join("attachments").join(format!("{uid}-{index}"));
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let path = dir.join(&a.filename);
+    std::fs::write(&path, &a.data).map_err(err)?;
+    app.opener().open_path(path.display().to_string(), None::<&str>).map_err(err)
+}
+
+#[tauri::command]
+async fn recent_headers(state: State<'_, AppState>, folder: String, count: u32) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    client(&state).await?.recent(&folder, count.min(1000) as usize).await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_messages(state: State<'_, AppState>, folder: String, uids: Vec<u32>) -> CmdResult<()> {
+    client(&state).await?.delete_many(&folder, &uids).await.map_err(err)
+}
+
+#[tauri::command]
+async fn move_messages(state: State<'_, AppState>, folder: String, uids: Vec<u32>, dest: String) -> CmdResult<()> {
+    client(&state).await?.move_many(&folder, &uids, &dest).await.map_err(err)
+}
+
+#[tauri::command]
+async fn empty_trash(state: State<'_, AppState>) -> CmdResult<u32> {
+    client(&state).await?.empty_trash().await.map_err(err)
+}
+
+#[derive(Serialize, Clone)]
+struct SendResult {
+    id: String,
+    /// Set when sending failed; the message was not sent.
+    error: Option<String>,
+    /// Mailbox the copy was saved to, if saving worked.
+    sent_folder: Option<String>,
+    /// Why the copy could not be saved (the message itself was sent).
+    save_error: Option<String>,
+}
+
+async fn deliver(c: Arc<ImapClient>, id: String, message: OutgoingMessage) -> SendResult {
+    let raw = match smtp::send(c.account(), &message).await {
+        Ok(raw) => raw,
+        Err(e) => return SendResult { id, error: Some(err(e)), sent_folder: None, save_error: None },
+    };
+    let (sent_folder, save_error) = match c.save_to_sent(&raw).await {
+        Ok(f) => (Some(f), None),
+        Err(e) => (None, Some(err(e))),
+    };
+    if let Some(draft) = &message.draft_id {
+        let _ = c.delete_draft(draft).await;
+    }
+    SendResult { id, error: None, sent_folder, save_error }
+}
+
+/// Sends after `delay_secs` (0 = now). Until then `cancel_send` can take it back.
+/// The result arrives as a "send-finished" event, even if the window was closed meanwhile.
+#[tauri::command]
+async fn queue_send(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message: OutgoingMessage,
+    delay_secs: u64,
+) -> CmdResult<String> {
+    let c = client(&state).await?;
+    // Validate now so mistakes show up before the undo timer, not after.
+    smtp::build(c.account(), &message).map_err(err)?;
+    let id = format!("send-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let task_id = id.clone();
+    let handle = app.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        // Past the undo window: claim the send. If it's gone, it was cancelled.
+        if handle.state::<AppState>().pending_sends.lock().unwrap().remove(&task_id).is_none() {
+            return;
+        }
+        let result = deliver(c, task_id, message).await;
+        // A failure must never go unnoticed, even with the window closed.
+        if let Some(e) = &result.error {
+            if !window_is_active(&handle) {
+                notify(&handle, "Message not sent", &e, None);
+            }
+        }
+        let _ = handle.emit("send-finished", result);
+    });
+    state.pending_sends.lock().unwrap().insert(id.clone(), task);
+    Ok(id)
+}
+
+/// Returns true if the message was stopped before it went out.
+#[tauri::command]
+fn cancel_send(state: State<'_, AppState>, id: String) -> bool {
+    match state.pending_sends.lock().unwrap().remove(&id) {
+        Some(task) => {
+            task.abort();
+            true
+        }
+        None => false,
+    }
+}
+
+#[tauri::command]
+async fn save_draft(state: State<'_, AppState>, message: OutgoingMessage) -> CmdResult<()> {
+    let c = client(&state).await?;
+    let id = message.draft_id.clone().ok_or("Missing draft id")?;
+    let email = smtp::build_draft(c.account(), &message).map_err(err)?;
+    c.save_draft(&email.formatted(), &id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_draft(state: State<'_, AppState>, draft_id: String) -> CmdResult<()> {
+    client(&state).await?.delete_draft(&draft_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn get_prefs(state: State<'_, AppState>) -> Prefs {
+    state.prefs.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_push_status(state: State<'_, AppState>) -> String {
+    state.push_status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn set_prefs(app: AppHandle, state: State<'_, AppState>, prefs: Prefs) -> CmdResult<Prefs> {
+    let autostart = app.autolaunch();
+    if prefs.start_with_windows != autostart.is_enabled().unwrap_or(false) {
+        if prefs.start_with_windows { autostart.enable() } else { autostart.disable() }.map_err(err)?;
+    }
+    if let Some(tray) = state.tray.lock().unwrap().as_ref() {
+        tray.set_visible(prefs.show_tray_icon).map_err(err)?;
+    }
+    std::fs::write(config_file(&app, "prefs.json")?, serde_json::to_vec_pretty(&prefs).map_err(err)?).map_err(err)?;
+    *state.prefs.lock().unwrap() = prefs.clone();
+    Ok(prefs)
+}
+
+/// Opens a link from an email in the default browser (or mail handler).
+/// Only web and mail links are allowed; anything else (file:, javascript:, ...) is refused.
+#[tauri::command]
+fn open_link(app: AppHandle, url: String) -> CmdResult<()> {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return Err("Only web and email links can be opened".into());
+    }
+    app.opener().open_url(url.trim(), None::<&str>).map_err(err)
+}
+
+#[tauri::command]
+fn test_notification(app: AppHandle) -> CmdResult<()> {
+    show_toast(&app, "Halcyon Mail", "Notifications are working. New mail will appear like this.", None)
+}
+
+/// Which message a notification opens when clicked.
+#[derive(Serialize, Clone, Debug)]
+struct OpenTarget {
+    folder: String,
+    uid: u32,
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarget>) {
+    if let Err(e) = show_toast(app, title, body, target) {
+        eprintln!("notification failed: {e}");
+    }
+}
+
+/// Windows toast with the mail sound; clicking it brings the window up and opens the message.
+#[cfg(windows)]
+fn show_toast(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarget>) -> CmdResult<()> {
+    use tauri_winrt_notification::{Sound, Toast};
+    let sound = app.state::<AppState>().prefs.lock().unwrap().notification_sound;
+    let handle = app.clone();
+    Toast::new(&app.config().identifier)
+        .title(title)
+        .text1(body)
+        .sound(if sound { Some(Sound::Mail) } else { None })
+        .on_activated(move |_| {
+            show_main_window(&handle);
+            if let Some(t) = &target {
+                let _ = handle.emit("open-message", t.clone());
+            }
+            Ok(())
+        })
+        .show()
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(not(windows))]
+fn show_toast(app: &AppHandle, title: &str, body: &str, _target: Option<OpenTarget>) -> CmdResult<()> {
+    app.notification().builder().title(title).body(body).show().map_err(err)
+}
+
+/// Windows only shows toasts from apps it knows. The installer registers the app,
+/// but the standalone .exe isn't, so register our AppUserModelID for this user
+/// (HKCU, no admin needed). Safe to repeat on every start.
+#[cfg(windows)]
+fn register_for_notifications(app: &AppHandle) {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let id = &app.config().identifier;
+    let icon = app.path().app_data_dir().ok().map(|d| d.join("notification-icon.png"));
+    if let Some(icon) = &icon {
+        let _ = std::fs::create_dir_all(icon.parent().unwrap());
+        let _ = std::fs::write(icon, include_bytes!("../icons/128x128.png"));
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(format!(r"Software\Classes\AppUserModelId\{id}")) {
+        let _ = key.set_value("DisplayName", &"Halcyon Mail".to_string());
+        if let Some(icon) = icon {
+            let _ = key.set_value("IconUri", &icon.display().to_string());
+        }
+        let _ = key.set_value("IconBackgroundColor", &"FF0071E3".to_string());
+    }
+}
+
+#[cfg(not(windows))]
+fn register_for_notifications(_app: &AppHandle) {}
+
+/// The app used to be called Cirrus Mail. On the first start under the new name, copy its
+/// saved account, preferences and window storage (UI settings) so nothing has to be set up
+/// again. The password stays in Windows Credential Manager under the same name, so sign-in
+/// carries over by itself. Old files are copied, never moved or deleted.
+const OLD_IDENTIFIER: &str = "net.cielblue.cirrusmail";
+
+fn migrate_from_cirrus(app: &AppHandle) {
+    let id = app.config().identifier.clone();
+    let sibling = |dir: std::path::PathBuf| -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        if dir.file_name()?.to_str()? != id {
+            return None;
+        }
+        Some((dir.with_file_name(OLD_IDENTIFIER), dir))
+    };
+    if let Some((old, new)) = app.path().app_config_dir().ok().and_then(sibling) {
+        if old.is_dir() && !new.join("account.json").exists() && !new.join("prefs.json").exists() {
+            let _ = std::fs::create_dir_all(&new);
+            for f in ["account.json", "prefs.json"] {
+                if old.join(f).exists() {
+                    let _ = std::fs::copy(old.join(f), new.join(f));
+                }
+            }
+        }
+    }
+    if let Some((old, new)) = app.path().app_local_data_dir().ok().and_then(sibling) {
+        let (old_wv, new_wv) = (old.join("EBWebView"), new.join("EBWebView"));
+        if old_wv.is_dir() && !new_wv.exists() {
+            let _ = copy_dir(&old_wv, &new_wv);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The old "start with Windows" entry points at Cirrus Mail.exe, which no longer exists.
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        for path in [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        ] {
+            if let Ok(key) = hkcu.open_subkey_with_flags(path, KEY_ALL_ACCESS) {
+                let _ = key.delete_value("Cirrus Mail");
+            }
+        }
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            // Lock files of a still-running old app can't be copied; skip them.
+            let _ = std::fs::copy(entry.path(), &target);
+        }
+    }
+    Ok(())
+}
+
+
+/// Downloads likely-next messages in the background so opening them is instant.
+#[tauri::command]
+async fn prefetch(app: AppHandle, state: State<'_, AppState>, folder: String, uids: Vec<u32>) -> CmdResult<usize> {
+    let c = client(&state).await?;
+    let n = c.prefetch(&folder, &uids).await.map_err(err)?;
+    // Keep what we fetched on disk too, so it can be read offline.
+    let bodies: Vec<MessageDetail> = uids.iter().filter_map(|u| c.cached_detail(&folder, *u)).collect();
+    offline::save_bodies(&app, bodies).await;
+    Ok(n)
+}
+
+/// Colours the native Windows title bar (real minimize/maximize/close buttons,
+/// Snap Layouts included) to match the app's light or dark theme.
+#[tauri::command]
+fn set_titlebar_theme(app: AppHandle, dark: bool) {
+    if let Some(w) = app.get_webview_window("main") {
+        style_titlebar(&w, dark);
+    }
+}
+
+#[cfg(windows)]
+fn style_titlebar(window: &tauri::WebviewWindow, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
+    };
+    let Ok(hwnd) = window.hwnd() else { return };
+    let h = hwnd.0 as _;
+    // COLORREF is 0x00BBGGRR. Caption matches the app background; text and border are subtle.
+    let (caption, text, border): (u32, u32, u32) =
+        if dark { (0x001E1E1E, 0x00F7F5F5, 0x003C3A3A) } else { (0x00FFFFFF, 0x001F1D1D, 0x00EAE5E5) };
+    let dark_mode: i32 = dark as i32;
+    unsafe {
+        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as _, &dark_mode as *const i32 as _, 4);
+        DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR as _, &caption as *const u32 as _, 4);
+        DwmSetWindowAttribute(h, DWMWA_TEXT_COLOR as _, &text as *const u32 as _, 4);
+        DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR as _, &border as *const u32 as _, 4);
+    }
+}
+
+#[cfg(not(windows))]
+fn style_titlebar(_window: &tauri::WebviewWindow, _dark: bool) {}
+
+/// Shows the unread count in the tray tooltip.
+#[tauri::command]
+fn set_unread_count(state: State<'_, AppState>, count: u32) {
+    if let Some(tray) = state.tray.lock().unwrap().as_ref() {
+        let tip = if count == 0 { "Halcyon Mail".to_string() } else { format!("Halcyon Mail: {count} unread") };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
+    let open = MenuItem::with_id(app, "open", "Open Halcyon Mail", true, None::<&str>)?;
+    let check = MenuItem::with_id(app, "check", "Check for New Mail", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Halcyon Mail", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &check, &PredefinedMenuItem::separator(app)?, &quit])?;
+    TrayIconBuilder::with_id("main-tray")
+        .icon(app.default_window_icon().cloned().expect("app icon"))
+        .tooltip("Halcyon Mail")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main_window(app),
+            "check" => {
+                let _ = app.emit("inbox-changed", ());
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        // Must be first: launching the .exe again just brings the running app forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![HIDDEN_ARG])))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(AppState::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            // Before anything reads settings or the window's storage: bring over Cirrus Mail's.
+            migrate_from_cirrus(&handle);
+            // The window is created here (not from the config) so the migration above can copy
+            // its saved settings before WebView2 opens its storage.
+            let config = app.config().app.windows.iter().find(|w| w.label == "main").cloned();
+            if let Some(config) = config {
+                tauri::WebviewWindowBuilder::from_config(app, &config)?.build()?;
+            }
+            let prefs = load_prefs(&handle);
+            register_for_notifications(&handle);
+            let tray = build_tray(&handle)?;
+            tray.set_visible(prefs.show_tray_icon)?;
+            let state = app.state::<AppState>();
+            *state.tray.lock().unwrap() = Some(tray);
+            if prefs.start_with_windows {
+                let autostart = handle.autolaunch();
+                if !autostart.is_enabled().unwrap_or(false) {
+                    let _ = autostart.enable();
+                }
+            }
+            *state.prefs.lock().unwrap() = prefs;
+            *state.push_status.lock().unwrap() = "off".into();
+            if let Some(w) = handle.get_webview_window("main") {
+                let dark = w.theme().map(|t| t == tauri::Theme::Dark).unwrap_or(false);
+                style_titlebar(&w, dark);
+            }
+            automation::start_scheduler(&handle);
+            if !std::env::args().any(|a| a == HIDDEN_ARG) {
+                show_main_window(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let keep = window.app_handle().state::<AppState>().prefs.lock().unwrap().run_in_background;
+                if keep {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            restore_session,
+            offline::cached_folders,
+            offline::cached_list,
+            offline::clear_offline_cache,
+            offline::is_online,
+            offline::contacts,
+            offline::refresh_contacts,
+            sign_in,
+            sign_out,
+            list_folders,
+            list_messages,
+            get_message,
+            set_seen,
+            delete_message,
+            set_flags,
+            search_messages,
+            related_messages,
+            recent_headers,
+            attachment_data,
+            save_attachments,
+            reveal_saved,
+            open_attachment,
+            automation::run_rules,
+            automation::vip_messages,
+            automation::get_schedule,
+            automation::schedule_send,
+            automation::cancel_scheduled,
+            automation::send_scheduled_now,
+            automation::snooze,
+            automation::unsnooze,
+            delete_messages,
+            move_messages,
+            empty_trash,
+            queue_send,
+            cancel_send,
+            save_draft,
+            delete_draft,
+            get_prefs,
+            set_prefs,
+            get_push_status,
+            set_unread_count,
+            open_link,
+            prefetch,
+            set_titlebar_theme,
+            test_notification,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Halcyon Mail")
+        .run(|app, event| {
+            // Keep running in the tray when the last window is hidden.
+            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
+                if app.state::<AppState>().prefs.lock().unwrap().run_in_background {
+                    api.prevent_exit();
+                }
+            }
+        });
+}

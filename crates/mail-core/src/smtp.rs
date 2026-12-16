@@ -1,0 +1,200 @@
+use anyhow::{Context, Result};
+use lettre::message::{Mailbox, MultiPart, header::ContentType};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+
+use crate::account::{Account, SMTP_HOST, SMTP_PORT};
+use crate::model::OutgoingMessage;
+
+fn parse_list(list: &[String]) -> Result<Vec<Mailbox>> {
+    list.iter()
+        .flat_map(|s| s.split([',', ';']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<Mailbox>().with_context(|| format!("Invalid address: {s}")))
+        .collect()
+}
+
+/// Builds the RFC 5322 message. Returned bytes are also what gets saved to Sent.
+pub fn build(account: &Account, msg: &OutgoingMessage) -> Result<Message> {
+    build_inner(account, msg, false)
+}
+
+/// Builds a draft: recipients are optional and the Message-ID is the draft's
+/// stable id, so a later save can replace the earlier copy.
+pub fn build_draft(account: &Account, msg: &OutgoingMessage) -> Result<Message> {
+    build_inner(account, msg, true)
+}
+
+fn build_inner(account: &Account, msg: &OutgoingMessage, draft: bool) -> Result<Message> {
+    let name = msg.from_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&account.display_name);
+    let email = msg.from_email.as_deref().map(str::trim).filter(|e| !e.is_empty()).unwrap_or(&account.email);
+    let addr: lettre::Address = email.parse().with_context(|| format!("Invalid From address: {email}"))?;
+    let from = Mailbox::new(Some(name.trim().to_string()).filter(|n| !n.is_empty()), addr.clone());
+    let mut b = Message::builder().from(from).subject(&msg.subject);
+    let to = parse_list(&msg.to)?;
+    let cc = parse_list(&msg.cc)?;
+    let bcc = parse_list(&msg.bcc)?;
+    if !draft {
+        anyhow::ensure!(!to.is_empty() || !cc.is_empty() || !bcc.is_empty(), "Add at least one recipient");
+    } else if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        // A draft may have no recipients yet; give lettre an envelope so it can build.
+        b = b.envelope(lettre::address::Envelope::new(Some(addr.clone()), vec![addr])?);
+    }
+    for m in to {
+        b = b.to(m);
+    }
+    for m in cc {
+        b = b.cc(m);
+    }
+    for m in bcc {
+        b = b.bcc(m);
+    }
+    if let Some(id) = &msg.in_reply_to {
+        b = b.in_reply_to(id.clone());
+    }
+    if !msg.references.is_empty() {
+        b = b.references(msg.references.join(" "));
+    }
+    if let Some(id) = &msg.draft_id {
+        if draft {
+            b = b.message_id(Some(id.clone()));
+        }
+    }
+    let has_html = msg.html.as_deref().is_some_and(|h| !h.trim().is_empty());
+    if msg.attachments.is_empty() {
+        return Ok(if has_html {
+            b.multipart(MultiPart::alternative_plain_html(msg.body.clone(), wrap_html(msg.html.as_deref().unwrap())))?
+        } else {
+            b.header(ContentType::TEXT_PLAIN).body(msg.body.clone())?
+        });
+    }
+    let mut mixed = if has_html {
+        MultiPart::mixed().multipart(MultiPart::alternative_plain_html(msg.body.clone(), wrap_html(msg.html.as_deref().unwrap())))
+    } else {
+        MultiPart::mixed().singlepart(lettre::message::SinglePart::plain(msg.body.clone()))
+    };
+    for a in &msg.attachments {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(a.data.trim())
+            .with_context(|| format!("Could not read the attachment {}", a.filename))?;
+        let ct = ContentType::parse(if a.content_type.is_empty() { "application/octet-stream" } else { &a.content_type })
+            .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+        mixed = mixed.singlepart(lettre::message::Attachment::new(crate::imap::safe_filename(&a.filename)).body(bytes, ct));
+    }
+    Ok(b.multipart(mixed)?)
+}
+
+/// Gives outgoing HTML a complete document with a sensible default font.
+fn wrap_html(fragment: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>\
+         <body style=\"font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45\">{fragment}</body></html>"
+    )
+}
+
+/// Sends through smtp.mail.me.com:587 with STARTTLS.
+pub async fn send(account: &Account, msg: &OutgoingMessage) -> Result<Vec<u8>> {
+    let email = build(account, msg)?;
+    let raw = email.formatted();
+    let transport = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(SMTP_HOST)?
+        .port(SMTP_PORT)
+        .credentials(Credentials::new(account.email.clone(), account.password.clone()))
+        .build();
+    transport.send(email).await.context("SMTP send failed")?;
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_reply_with_threading_headers() {
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let msg = OutgoingMessage {
+            to: vec!["a@example.com, B <b@example.com>".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Re: hi".into(),
+            body: "hello".into(),
+            in_reply_to: Some("<x@y>".into()),
+            references: vec!["<x@y>".into()],
+            from_name: None,
+            from_email: None,
+            html: None,
+            draft_id: None, attachments: vec![],
+        };
+        let raw = String::from_utf8(build(&acct, &msg).unwrap().formatted()).unwrap();
+        assert!(raw.contains("From: Me <me@icloud.com>"));
+        assert!(raw.contains("b@example.com"));
+        assert!(raw.contains("In-Reply-To: <x@y>"));
+    }
+
+    #[test]
+    fn can_send_from_alias() {
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let msg = OutgoingMessage {
+            to: vec!["a@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(),
+            in_reply_to: None, references: vec![], from_name: Some("Shop".into()), from_email: Some("alias@icloud.com".into()),
+            html: None, draft_id: None, attachments: vec![],
+        };
+        let raw = String::from_utf8(build(&acct, &msg).unwrap().formatted()).unwrap();
+        assert!(raw.contains("From: Shop <alias@icloud.com>"), "{raw}");
+    }
+
+    #[test]
+    fn html_mail_has_plain_text_alternative() {
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let msg = OutgoingMessage {
+            to: vec!["a@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "Hello".into(),
+            in_reply_to: None, references: vec![], from_name: None, from_email: None,
+            html: Some("<p><b>Hello</b></p>".into()), draft_id: None, attachments: vec![],
+        };
+        let raw = String::from_utf8(build(&acct, &msg).unwrap().formatted()).unwrap();
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("text/plain") && raw.contains("text/html"));
+    }
+
+    #[test]
+    fn draft_without_recipients_builds_with_stable_id() {
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let msg = OutgoingMessage {
+            to: vec![], cc: vec![], bcc: vec![], subject: "".into(), body: "idea".into(),
+            in_reply_to: None, references: vec![], from_name: None, from_email: None,
+            html: None, draft_id: Some("<draft-1@halcyon>".into()), attachments: vec![],
+        };
+        let raw = String::from_utf8(build_draft(&acct, &msg).unwrap().formatted()).unwrap();
+        assert!(raw.contains("Message-ID: <draft-1@halcyon>"), "{raw}");
+        assert!(build(&acct, &msg).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_recipients() {
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let msg = OutgoingMessage { to: vec!["  ".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(), in_reply_to: None, references: vec![], from_name: None, from_email: None, html: None, draft_id: None, attachments: vec![] };
+        assert!(build(&acct, &msg).is_err());
+    }
+
+    #[test]
+    fn attachments_are_included() {
+        let acc = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let msg = OutgoingMessage {
+            to: vec!["a@example.com".into()],
+            subject: "Files".into(),
+            body: "see attached".into(),
+            html: Some("<p>see attached</p>".into()),
+            attachments: vec![crate::model::OutgoingAttachment {
+                filename: "notes.txt".into(),
+                content_type: "text/plain".into(),
+                data: "aGVsbG8=".into(),
+            }],
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build(&acc, &msg).unwrap().formatted()).unwrap();
+        assert!(raw.contains("multipart/mixed"), "{raw}");
+        assert!(raw.contains("filename=\"notes.txt\""), "{raw}");
+        assert!(raw.contains("multipart/alternative"), "{raw}");
+    }
+}

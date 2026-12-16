@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Halcyon Mail</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Sign-in -->
+  <section id="signin" class="signin hidden">
+    <form id="signin-form" class="signin-card" autocomplete="off">
+      <img src="icon.png" alt="" class="signin-icon" />
+      <h1>Sign in to iCloud Mail</h1>
+      <p class="muted">Use an <strong>app-specific password</strong>, not your Apple ID password.
+        Create one at <a href="https://account.apple.com" data-external>account.apple.com</a>
+        under Sign-In and Security.</p>
+      <label>Email<input id="si-email" type="email" placeholder="name@icloud.com" required /></label>
+      <label>Your name<input id="si-name" type="text" placeholder="Shown to people you email" /></label>
+      <label>App-specific password<input id="si-pass" type="password" placeholder="xxxx-xxxx-xxxx-xxxx" required /></label>
+      <div id="si-error" class="error hidden"></div>
+      <button id="si-submit" class="btn primary" type="submit">Sign In</button>
+    </form>
+  </section>
+
+  <!-- Main app -->
+  <main id="app" class="app hidden">
+    <div class="splitter" data-split="sidebar" title="Drag to resize (double-click to reset)"></div>
+    <div class="splitter" data-split="list" title="Drag to resize (double-click to reset)"></div>
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span class="brand">Mail</span>
+        <button id="btn-compose" class="icon-btn" title="New message (N)">
+          <svg viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5-4-4L4 16v4zM16 4l4 4"/></svg>
+        </button>
+      </div>
+      <div class="section-label">Mailboxes</div>
+      <nav id="folders" class="folders"></nav>
+      <div class="sidebar-foot">
+        <div id="account-email" class="account"></div>
+        <button id="btn-settings" class="foot-btn" title="Settings (Ctrl+,)">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <section class="list-pane">
+      <header class="list-head">
+        <div>
+          <h2 id="folder-title">Inbox</h2>
+          <div id="folder-count" class="muted small"></div>
+        </div>
+        <span class="head-actions">
+        <button id="btn-empty-trash" class="text-btn danger hidden" type="button" title="Permanently delete everything in Trash">Empty Trash</button>
+        <button id="btn-refresh" class="icon-btn" title="Refresh (F5)">
+          <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>
+        </button>
+        </span>
+      </header>
+      <div id="offline-bar" class="offline-bar hidden"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M8.5 16.5a5 5 0 0 1 7 0M5 12.5a10 10 0 0 1 4-2.3M19 12.5a10 10 0 0 0-2.6-1.8M2 8.8a15 15 0 0 1 4.3-2.6M22 8.8A15 15 0 0 0 11 5"/></svg><span>You're offline. Showing mail saved on this PC.</span></div>
+      <div class="search-bar">
+        <label class="search-box">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+          <input id="search" type="search" placeholder="Search" autocomplete="off" spellcheck="false" />
+          <button id="search-clear" class="clear hidden" type="button" title="Clear search">×</button>
+        </label>
+        <button id="btn-sort" class="icon-btn" type="button" title="Sort and view">
+          <svg viewBox="0 0 24 24"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
+        </button>
+      </div>
+      <div id="list" class="list" tabindex="0"></div>
+    </section>
+
+    <section class="reader-pane">
+      <header class="reader-toolbar">
+        <button class="icon-btn" data-action="move" title="Move to mailbox">
+          <svg viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5zM10 13h6M13.5 10.5 16 13l-2.5 2.5"/></svg>
+        </button>
+        <button class="icon-btn" data-action="delete" title="Delete (Del)">
+          <svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg>
+        </button>
+        <span class="spacer"></span>
+        <button class="icon-btn" data-action="reply" title="Reply (R)">
+          <svg viewBox="0 0 24 24"><path d="M10 6 4 12l6 6M4 12h10a6 6 0 0 1 6 6"/></svg>
+        </button>
+        <button class="icon-btn" data-action="replyAll" title="Reply all (Shift+R)">
+          <svg viewBox="0 0 24 24"><path d="M12 6 6 12l6 6M8 6 2 12l6 6M6 12h8a6 6 0 0 1 6 6"/></svg>
+        </button>
+        <button class="icon-btn" data-action="forward" title="Forward (F)">
+          <svg viewBox="0 0 24 24"><path d="M14 6l6 6-6 6M20 12H10a6 6 0 0 0-6 6"/></svg>
+        </button>
+      </header>
+      <div id="reader" class="reader">
+        <div class="empty">No message selected</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Compose sheet -->
+  <div id="compose" class="compose-backdrop hidden">
+    <form id="compose-form" class="compose" autocomplete="off">
+      <header class="compose-head">
+        <button type="button" id="compose-cancel" class="link-btn" title="Close and keep as draft (Esc)">Close</button>
+        <strong id="compose-title">New Message</strong>
+        <div class="compose-actions">
+          <button type="button" id="compose-discard" class="icon-btn" title="Delete draft">
+            <svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg>
+          </button>
+          <button type="button" id="compose-save" class="icon-btn" title="Save draft (Ctrl+S)">
+            <svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5zM8 4v5h8V4M8 20v-6h8v6"/></svg>
+          </button>
+          <span class="send-group"><button type="submit" id="compose-send" class="btn primary small-btn" title="Send (Ctrl+Enter)">Send</button><button type="button" id="compose-later" class="btn primary small-btn later" title="Send later"><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button></span>
+        </div>
+      </header>
+      <label class="field hidden" id="from-row"><span>From:</span><select id="c-from" title="Send from"></select></label>
+      <label class="field"><span>To:</span><input id="c-to" type="text" /><button type="button" id="btn-bcc" class="link-btn small">Bcc</button></label>
+      <label class="field"><span>Cc:</span><input id="c-cc" type="text" /></label>
+      <label class="field hidden" id="bcc-row"><span>Bcc:</span><input id="c-bcc" type="text" /></label>
+      <label class="field"><span>Subject:</span><input id="c-subject" type="text" />
+        <button type="button" id="btn-attach" class="icon-btn" title="Attach files (or drop them here)"><svg viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7"/></svg></button>
+        <input id="c-file" type="file" multiple hidden /></label>
+      <div id="c-attachments" class="c-attachments hidden"></div>
+      <div class="fmt-bar">
+        <select id="fmt-font" title="Font">
+          <option value="">Font</option>
+          <option value="Segoe UI, Helvetica, Arial, sans-serif">Sans Serif</option>
+          <option value="Georgia, 'Times New Roman', serif">Serif</option>
+          <option value="Consolas, 'Courier New', monospace">Monospace</option>
+          <option value="'Comic Sans MS', cursive">Casual</option>
+        </select>
+        <select id="fmt-size" title="Text size">
+          <option value="">Size</option>
+          <option value="2">Small</option>
+          <option value="3">Normal</option>
+          <option value="5">Large</option>
+          <option value="6">Huge</option>
+        </select>
+        <span class="sep"></span>
+        <button type="button" data-cmd="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+        <button type="button" data-cmd="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+        <button type="button" data-cmd="underline" title="Underline (Ctrl+U)"><u>U</u></button>
+        <button type="button" data-cmd="strikeThrough" title="Strikethrough"><s>S</s></button>
+        <label class="color-btn" title="Text colour">A<input id="fmt-color" type="color" value="#d70015" /></label>
+        <label class="color-btn hl" title="Highlight">H<input id="fmt-highlight" type="color" value="#fff3a3" /></label>
+        <span class="sep"></span>
+        <button type="button" data-cmd="insertUnorderedList" title="Bulleted list"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg></button>
+        <button type="button" data-cmd="insertOrderedList" title="Numbered list"><svg viewBox="0 0 24 24"><path d="M10 6h10M10 12h10M10 18h10M4 5h1v4M4 9h2M4 15h2l-2 3h2"/></svg></button>
+        <button type="button" data-cmd="outdent" title="Decrease indent"><svg viewBox="0 0 24 24"><path d="M11 6h9M11 12h9M11 18h9M7 9l-3 3 3 3"/></svg></button>
+        <button type="button" data-cmd="indent" title="Increase indent"><svg viewBox="0 0 24 24"><path d="M11 6h9M11 12h9M11 18h9M4 9l3 3-3 3"/></svg></button>
+        <span class="sep"></span>
+        <button type="button" data-cmd="justifyLeft" title="Align left"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 10h10M4 14h16M4 18h10"/></svg></button>
+        <button type="button" data-cmd="justifyCenter" title="Center"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 10h10M4 14h16M7 18h10"/></svg></button>
+        <button type="button" data-cmd="justifyRight" title="Align right"><svg viewBox="0 0 24 24"><path d="M4 6h16M10 10h10M4 14h16M10 18h10"/></svg></button>
+        <span class="sep"></span>
+        <button type="button" data-cmd="formatBlock" data-value="blockquote" title="Quote"><svg viewBox="0 0 24 24"><path d="M5 6v12M9 8h10M9 12h10M9 16h7"/></svg></button>
+        <button type="button" data-cmd="createLink" title="Insert link"><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg></button>
+        <button type="button" data-cmd="insertHorizontalRule" title="Divider line"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
+        <button type="button" data-cmd="removeFormat" title="Clear formatting"><svg viewBox="0 0 24 24"><path d="M6 5h12M12 5l-3 14M5 19l14-14"/></svg></button>
+        <span class="sep"></span>
+        <button type="button" data-cmd="undo" title="Undo (Ctrl+Z)"><svg viewBox="0 0 24 24"><path d="M9 7 4 12l5 5M4 12h11a5 5 0 0 1 0 10h-2"/></svg></button>
+        <button type="button" data-cmd="redo" title="Redo (Ctrl+Y)"><svg viewBox="0 0 24 24"><path d="m15 7 5 5-5 5M20 12H9a5 5 0 0 0 0 10h2"/></svg></button>
+      </div>
+      <div class="link-row hidden" id="link-row">
+        <input id="link-url" type="text" placeholder="https://example.com" />
+        <button type="button" id="link-apply" class="btn primary small-btn">Add Link</button>
+      </div>
+      <div id="c-editor" class="editor" contenteditable="true" spellcheck="true"></div>
+      <div id="compose-error" class="error hidden"></div>
+    </form>
+  </div>
+
+  <!-- Settings sheet -->
+  <div id="settings" class="compose-backdrop hidden">
+    <div class="settings">
+      <nav class="settings-nav">
+        <div class="settings-title">Settings</div>
+        <button class="tab active" data-tab="general">General</button>
+        <button class="tab" data-tab="accounts">Account</button>
+        <button class="tab" data-tab="composing">Composing</button>
+        <button class="tab" data-tab="viewing">Viewing</button>
+        <button class="tab" data-tab="rules">VIPs &amp; Rules</button>
+      </nav>
+      <div class="settings-body">
+        <section class="pane" data-pane="general">
+          <h3>General</h3>
+          <div class="group">
+            <label class="setting"><span>Appearance</span>
+              <select data-key="theme">
+                <option value="system">Match Windows</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select></label>
+            <div class="setting"><span>New mail</span><span id="push-status" class="status">Arrives instantly (push)</span></div>
+            <label class="setting"><span>Show Windows notifications for new mail</span>
+              <input type="checkbox" class="switch" data-pref="notifications" /></label>
+            <label class="setting"><span>Play a sound with new mail notifications</span>
+              <input type="checkbox" class="switch" data-pref="notification_sound" /></label>
+            <div class="setting"><span>Check that notifications reach you</span>
+              <button id="btn-test-notify" class="btn secondary small-btn" type="button">Send Test</button></div>
+            <label class="setting"><span>Ask before deleting a message</span>
+              <input type="checkbox" class="switch" data-key="confirmDelete" /></label>
+          </div>
+          <h4>Background</h4>
+          <div class="group">
+            <label class="setting"><span>Keep running in the background when the window is closed</span>
+              <input type="checkbox" class="switch" data-pref="run_in_background" /></label>
+            <label class="setting"><span>Show icon in the system tray</span>
+              <input type="checkbox" class="switch" data-pref="show_tray_icon" /></label>
+            <label class="setting"><span>Start Halcyon Mail when Windows starts</span>
+              <input type="checkbox" class="switch" data-pref="start_with_windows" /></label>
+          </div>
+          <p class="hint">When Halcyon Mail starts with Windows it opens quietly in the background. If the tray icon is hidden, open the app again from the Start menu or the .exe to bring the window back. To quit completely, use "Quit Halcyon Mail" in the tray menu or turn off background running.</p>
+        </section>
+        <section class="pane hidden" data-pane="accounts">
+          <h3>Account</h3>
+          <div class="group">
+            <div class="setting"><span>iCloud address</span><strong id="set-email"></strong></div>
+            <label class="setting"><span>Your name</span>
+              <input type="text" data-key="fromName" placeholder="Shown to people you email" /></label>
+            <label class="setting"><span>Send from</span>
+              <input type="email" data-key="fromEmail" placeholder="Your iCloud address" /></label>
+          </div>
+          <p class="hint">"Send from" can be any alias or custom-domain address set up in iCloud Mail. Leave it empty to use your main address.</p>
+          <div class="group">
+            <label class="setting column"><span>Your other addresses (aliases and Hide My Email), one per line. They appear in the From menu when you write, and replies to mail sent to one of them go out from it.</span>
+              <textarea data-key="aliases" rows="3" placeholder="alias@icloud.com"></textarea></label>
+          </div>
+          <div class="group">
+            <div class="setting"><span>Sign out and remove the saved password from this PC</span>
+              <button id="btn-signout" class="btn danger small-btn">Sign Out</button></div>
+          </div>
+        </section>
+        <section class="pane hidden" data-pane="composing">
+          <h3>Composing</h3>
+          <div class="group">
+            <label class="setting column"><span>Signature</span>
+              <textarea data-key="signature" rows="5" placeholder="Added to new messages, replies and forwards"></textarea></label>
+            <label class="setting"><span>Undo Send delay</span>
+              <select data-key="undoSendDelay">
+                <option value="0">Off</option>
+                <option value="5">5 seconds</option>
+                <option value="10">10 seconds</option>
+                <option value="20">20 seconds</option>
+                <option value="30">30 seconds</option>
+                <option value="60">1 minute</option>
+              </select></label>
+            <label class="setting"><span>Quote the original message when replying</span>
+              <input type="checkbox" class="switch" data-key="quoteReplies" /></label>
+          </div>
+        </section>
+        <section class="pane hidden" data-pane="rules">
+          <h3>VIPs</h3>
+          <div class="group">
+            <div class="setting column"><span>Mail from VIPs is marked with a star and collected under VIPs in the sidebar.</span>
+              <div id="vip-list" class="vip-list"></div>
+              <input id="vip-add" type="email" placeholder="Add a VIP: type an address and press Enter" /></div>
+            <label class="setting"><span>Only notify me about mail from VIPs</span>
+              <input type="checkbox" class="switch" data-pref="vip_only" /></label>
+          </div>
+          <h3>Rules</h3>
+          <div class="group">
+            <div id="rules-list" class="rules-list"></div>
+            <div class="setting"><button id="rule-add" class="btn secondary small-btn" type="button">Add Rule</button>
+              <button id="rule-run" class="btn secondary small-btn" type="button">Run on Inbox Now</button></div>
+          </div>
+          <p class="hint">Rules run on new mail as it arrives in your Inbox, also while the window is closed. "Run on Inbox Now" applies them to your newest 500 Inbox messages.</p>
+        </section>
+        <section class="pane hidden" data-pane="viewing">
+          <h3>Viewing</h3>
+          <div class="group">
+            <label class="setting"><span>Mark messages as read</span>
+              <select data-key="markRead">
+                <option value="open">When opened</option>
+                <option value="delay">After 3 seconds</option>
+                <option value="manual">Manually</option>
+              </select></label>
+            <label class="setting"><span>Load remote images from everyone</span>
+              <input type="checkbox" class="switch" data-key="loadRemoteImages" /></label>
+            <label class="setting"><span>Block email trackers (invisible pixels that report when you open a mail)</span>
+              <input type="checkbox" class="switch" data-key="blockTrackers" /></label>
+            <div class="setting"><span>Senders you always load images from</span>
+              <button id="btn-clear-senders" class="btn secondary small-btn" type="button">Clear list</button></div>
+            <div class="setting"><span>Keyboard shortcuts</span>
+              <button id="btn-shortcuts" class="btn secondary small-btn" type="button">Show (?)</button></div>
+            <label class="setting"><span>Text size</span>
+              <select data-key="fontSize">
+                <option value="13">Small</option>
+                <option value="14">Medium</option>
+                <option value="16">Large</option>
+                <option value="18">Extra large</option>
+              </select></label>
+          </div>
+          <p class="hint">Remote images can tell the sender when and where you opened a message. When they're off, you can still load them for one message with the "Load images" button.</p>
+          <h3>Offline</h3>
+          <div class="group">
+            <label class="setting"><span>Keep recent mail on this PC for offline reading</span>
+              <input type="checkbox" class="switch" data-pref="offline_cache" /></label>
+            <div class="setting"><span>Saved mail and contacts</span>
+              <button id="btn-clear-cache" class="btn secondary small-btn" type="button">Clear Saved Mail</button></div>
+          </div>
+          <p class="hint">Halcyon Mail keeps your folder list, the newest messages in each mailbox and the messages you've opened (up to 400 per mailbox) in your Windows user folder, so it starts instantly and you can read mail without a connection. Signing out removes it.</p>
+          <h3>Contacts</h3>
+          <div class="group">
+            <div class="setting"><span id="contacts-status">Suggestions come from iCloud Contacts and people you've emailed.</span>
+              <button id="btn-refresh-contacts" class="btn secondary small-btn" type="button">Refresh Contacts</button></div>
+          </div>
+        </section>
+      </div>
+      <button id="settings-close" class="settings-done btn primary small-btn">Done</button>
+    </div>
+  </div>
+
+  <div id="shortcuts" class="modal hidden" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+    <div class="modal-card shortcuts-card">
+      <div class="shortcuts-head"><h3>Keyboard shortcuts</h3><button class="icon-btn modal-close" type="button" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+      <div class="shortcuts-grid">
+        <section><h4>Navigation</h4>
+          <div class="sc"><span class="keys"><kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>J</kbd> / <kbd>K</kbd></span><span>Previous / next message</span></div>
+          <div class="sc"><span class="keys"><kbd>Shift+↑</kbd> / <kbd>↓</kbd><kbd>Shift+click</kbd></span><span>Extend selection</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+click</kbd></span><span>Add or remove from selection</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+A</kbd></span><span>Select all</span></div>
+          <div class="sc"><span class="keys"><kbd>Esc</kbd></span><span>Clear selection / close</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+1</kbd> … <kbd>9</kbd></span><span>Go to mailbox 1 to 9</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+F</kbd> or  / </span><span>Search</span></div>
+          <div class="sc"><span class="keys"><kbd>F5</kbd></span><span>Check for new mail</span></div>
+        </section>
+        <section><h4>Messages</h4>
+          <div class="sc"><span class="keys"><kbd>N</kbd></span><span>New message</span></div>
+          <div class="sc"><span class="keys"><kbd>R</kbd></span><span>Reply</span></div>
+          <div class="sc"><span class="keys"><kbd>Shift+R</kbd></span><span>Reply all</span></div>
+          <div class="sc"><span class="keys"><kbd>F</kbd></span><span>Forward</span></div>
+          <div class="sc"><span class="keys"><kbd>U</kbd></span><span>Mark read / unread</span></div>
+          <div class="sc"><span class="keys"><kbd>S</kbd></span><span>Flag / unflag</span></div>
+          <div class="sc"><span class="keys"><kbd>E</kbd></span><span>Archive</span></div>
+          <div class="sc"><span class="keys"><kbd>M</kbd></span><span>Move to…</span></div>
+          <div class="sc"><span class="keys"><kbd>Z</kbd></span><span>Snooze</span></div>
+          <div class="sc"><span class="keys"><kbd>Del</kbd></span><span>Delete</span></div>
+        </section>
+        <section><h4>Writing</h4>
+          <div class="sc"><span class="keys"><kbd>Ctrl+Enter</kbd></span><span>Send</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+S</kbd></span><span>Save draft</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+B</kbd> / <kbd>I</kbd> / <kbd>U</kbd></span><span>Bold / italic / underline</span></div>
+          <div class="sc"><span class="keys"><kbd>Esc</kbd></span><span>Close (saves a draft)</span></div>
+        </section>
+        <section><h4>App</h4>
+          <div class="sc"><span class="keys"><kbd>Ctrl+,</kbd></span><span>Settings</span></div>
+          <div class="sc"><span class="keys"><kbd>?</kbd></span><span>This list</span></div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <div id="att-preview" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="att-preview-name">
+    <div class="att-card">
+      <header class="att-head">
+        <div class="att-title"><strong id="att-preview-name"></strong><span id="att-preview-size" class="muted small"></span></div>
+        <button id="att-open" class="btn small-btn" type="button">Open</button>
+        <button id="att-save" class="btn primary small-btn" type="button">Save</button>
+        <button id="att-close" class="icon-btn" type="button" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </header>
+      <div id="att-preview-body" class="att-body"></div>
+    </div>
+  </div>
+  <div id="when" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="when-title">
+    <div class="modal-card">
+      <h3 id="when-title">Pick a date and time</h3>
+      <p><input id="when-input" type="datetime-local" class="when-input" /></p>
+      <div class="modal-actions">
+        <button id="when-cancel" type="button" class="btn">Cancel</button>
+        <button id="when-ok" type="button" class="btn primary">OK</button>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <div id="confirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card">
+      <h3 id="confirm-title"></h3>
+      <p id="confirm-body"></p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" type="button" class="btn">Cancel</button>
+        <button id="confirm-ok" type="button" class="btn danger-fill"></button>
+      </div>
+    </div>
+  </div>
+  <div id="drag-ghost" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7l9 6 9-6M4 5h16v14H4z"/></svg><span></span><b></b></div>
+  <div id="action-toast" class="toast action hidden"><span id="action-text"></span><button id="action-btn" class="toast-btn"></button></div>
+  <script src="app.js"></script>
+</body>
+</html>

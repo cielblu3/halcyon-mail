@@ -1,0 +1,14 @@
+//! Core iCloud Mail logic: IMAP reading, SMTP sending and password storage.
+//! Kept free of any UI code so it can be tested on its own.
+
+pub mod account;
+pub mod carddav;
+pub mod imap;
+pub mod model;
+pub mod secrets;
+pub mod smtp;
+pub mod watch;
+
+pub use account::Account;
+pub use imap::ImapClient;
+pub use model::*;

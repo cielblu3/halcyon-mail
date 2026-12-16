@@ -1,0 +1,9 @@
+/target
+/src-tauri/target
+/src-tauri/gen
+/dist
+/dist_old
+*.exe
+*.msi
+*.pdb
+.env
