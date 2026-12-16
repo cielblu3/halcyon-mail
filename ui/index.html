@@ -176,7 +176,7 @@
       <nav class="settings-nav">
         <div class="settings-title">Settings</div>
         <button class="tab active" data-tab="general">General</button>
-        <button class="tab" data-tab="accounts">Account</button>
+        <button class="tab" data-tab="accounts">Accounts</button>
         <button class="tab" data-tab="composing">Composing</button>
         <button class="tab" data-tab="viewing">Viewing</button>
         <button class="tab" data-tab="rules">VIPs &amp; Rules</button>
@@ -213,9 +213,31 @@
           <p class="hint">When Halcyon Mail starts with Windows it opens quietly in the background. If the tray icon is hidden, open the app again from the Start menu or the .exe to bring the window back. To quit completely, use "Quit Halcyon Mail" in the tray menu or turn off background running.</p>
         </section>
         <section class="pane hidden" data-pane="accounts">
-          <h3>Account</h3>
+          <h3>Accounts</h3>
           <div class="group">
-            <div class="setting"><span>iCloud address</span><strong id="set-email"></strong></div>
+            <div id="accounts-list"></div>
+            <div class="setting"><span>Add iCloud, Gmail, Yahoo, Fastmail or any IMAP account</span>
+              <button id="btn-add-account" class="btn secondary small-btn" type="button">Add Account…</button></div>
+          </div>
+          <div id="add-account" class="group hidden">
+            <form id="na-form" autocomplete="off">
+              <label class="setting"><span>Provider</span><select id="na-provider"></select></label>
+              <label class="setting"><span>Email address</span><input id="na-email" type="email" required placeholder="name@example.com" /></label>
+              <label class="setting"><span>Your name</span><input id="na-name" type="text" placeholder="Shown to people you email" /></label>
+              <label class="setting"><span>App password</span><input id="na-pass" type="password" required /></label>
+              <div id="na-servers" class="hidden">
+                <label class="setting"><span>IMAP server</span><span class="pair"><input id="na-imap" type="text" placeholder="imap.example.com" /><input id="na-imap-port" type="number" value="993" /></span></label>
+                <label class="setting"><span>SMTP server</span><span class="pair"><input id="na-smtp" type="text" placeholder="smtp.example.com" /><input id="na-smtp-port" type="number" value="587" /></span></label>
+              </div>
+              <label class="setting"><span>User name (if not the address)</span><input id="na-login" type="text" placeholder="Optional" /></label>
+              <div class="setting column"><span id="na-help" class="muted small"></span><span id="na-error" class="error-text"></span></div>
+              <div class="setting"><span></span><button id="na-submit" type="submit" class="btn primary small-btn">Add Account</button></div>
+            </form>
+          </div>
+          <p class="hint">With more than one account, the sidebar shows each one, plus All Inboxes with every account's new mail together.</p>
+          <h3>This account</h3>
+          <div class="group">
+            <div class="setting"><span>Address</span><strong id="set-email"></strong></div>
             <label class="setting"><span>Your name</span>
               <input type="text" data-key="fromName" placeholder="Shown to people you email" /></label>
             <label class="setting"><span>Send from</span>
@@ -227,7 +249,7 @@
               <textarea data-key="aliases" rows="3" placeholder="alias@icloud.com"></textarea></label>
           </div>
           <div class="group">
-            <div class="setting"><span>Sign out and remove the saved password from this PC</span>
+            <div class="setting"><span>Sign out of the account you're viewing and remove its saved password from this PC</span>
               <button id="btn-signout" class="btn danger small-btn">Sign Out</button></div>
           </div>
         </section>

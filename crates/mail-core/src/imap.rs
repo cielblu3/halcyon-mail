@@ -11,7 +11,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 
-use crate::account::{Account, IMAP_HOST, IMAP_PORT};
+use crate::account::Account;
 use crate::model::*;
 
 pub(crate) type Session = async_imap::Session<TlsStream<TcpStream>>;
@@ -82,7 +82,7 @@ macro_rules! with_session {
             // A connection that silently died (Wi-Fi dropped, PC woke from sleep) must not hang forever.
             let result = match tokio::time::timeout(std::time::Duration::from_secs(90), async { $body }).await {
                 Ok(r) => r,
-                Err(_) => Err(anyhow!("iCloud didn't answer in time")),
+                Err(_) => Err(anyhow!("The mail server didn't answer in time")),
             };
             match result {
                 Ok(v) => break Ok(v),
@@ -197,23 +197,24 @@ pub(crate) async fn connect(account: &Account) -> Result<Session> {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let tcp = tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect((IMAP_HOST, IMAP_PORT)))
+    let host = account.imap_host.as_str();
+    let tcp = tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect((host, account.imap_port)))
         .await
-        .map_err(|_| anyhow!("Could not reach imap.mail.me.com (timed out)"))?
-        .context("Could not reach imap.mail.me.com")?;
+        .map_err(|_| anyhow!("Could not reach {host} (timed out)"))?
+        .with_context(|| format!("Could not reach {host}"))?;
     let tls = TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from(IMAP_HOST)?, tcp)
+        .connect(ServerName::try_from(host.to_string())?, tcp)
         .await
-        .context("TLS handshake with iCloud failed")?;
+        .with_context(|| format!("TLS handshake with {host} failed"))?;
     let mut client = async_imap::Client::new(tls);
     client
         .read_response()
         .await?
-        .ok_or_else(|| anyhow!("iCloud closed the connection before greeting"))?;
+        .ok_or_else(|| anyhow!("The mail server closed the connection before greeting"))?;
     client
-        .login(&account.email, &account.password)
+        .login(account.login_name(), &account.password)
         .await
-        .map_err(|(e, _)| anyhow!("Sign-in failed ({e}). Use an app-specific password, not your Apple ID password."))
+        .map_err(|(e, _)| anyhow!("Sign-in failed ({e}). Use an app-specific password, not your regular {} password.", account.provider_name()))
 }
 
 fn role_of(name: &str, attrs: &[NameAttribute<'_>]) -> &'static str {
@@ -682,6 +683,10 @@ impl ImapClient {
     }
     pub async fn save_to_sent(&self, raw: &[u8]) -> Result<String> {
         let sent = self.folder_for("sent", "Sent Messages").await?;
+        if !self.account.save_sent {
+            // The provider files sent mail itself (Gmail); a second copy would be a duplicate.
+            return Ok(sent);
+        }
         with_session!(self.bg, s, _sel => async {
             s.append(&sent, Some("(\\Seen)"), None, raw).await?;
             Ok::<_, anyhow::Error>(())

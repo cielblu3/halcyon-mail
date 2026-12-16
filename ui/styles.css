@@ -481,3 +481,25 @@ button.att-chip:hover { border-color: var(--accent); background: var(--accent-so
 .ac-text { min-width: 0; }
 .ac-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ac-email { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- batch 5: accounts ---------- */
+.acct-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; margin-right: 6px; vertical-align: middle; }
+.account-head { display: flex; align-items: center; padding: 10px 10px 4px; font-size: 11.5px; font-weight: 600; color: var(--muted); cursor: pointer; border-radius: 6px; }
+.account-head .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-head:hover { color: var(--text); }
+.account-head.current { color: var(--text); }
+.folder.all { margin-bottom: 4px; }
+.row .from .acct-dot { width: 7px; height: 7px; margin-right: 6px; }
+.acct-row { gap: 10px; }
+.acct-row .acct-dot { width: 10px; height: 10px; margin: 0; }
+.acct-text { flex: 1; min-width: 0; }
+.acct-email { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#na-form .setting input[type=text], #na-form .setting input[type=email], #na-form .setting input[type=password], #na-form .setting input[type=number] { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; outline: none; width: 260px; box-sizing: border-box; }
+#na-form .setting input:focus { border-color: var(--accent); }
+#btn-add-account { white-space: nowrap; }
+#na-form select { width: 260px; }
+.pair { display: flex; gap: 6px; }
+.pair input[type=text] { width: 190px !important; }
+.pair input[type=number] { width: 64px; }
+.error-text { color: var(--danger); font-size: 12px; }
+.error-text:empty { display: none; }

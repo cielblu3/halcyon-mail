@@ -2,13 +2,11 @@
 //! snoozed mail coming back, and messages scheduled to send later.
 //! They live in Rust so they work while the window is closed (the app keeps running in the tray).
 
-use std::sync::Arc;
-
 use mail_core::{ImapClient, MessageSummary, OutgoingMessage, smtp};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use super::{AppState, CmdResult, client, config_file, deliver, err, notify, window_is_active};
+use super::{AppState, CmdResult, client_for, config_file, deliver, err, notify, window_is_active};
 
 pub const SNOOZE_FOLDER: &str = "Snoozed";
 
@@ -91,19 +89,19 @@ pub async fn apply_rules(c: &ImapClient, rules: &[Rule], folder: &str, msgs: &[M
 
 /// Runs the rules over the newest 500 Inbox messages.
 #[tauri::command]
-pub async fn run_rules(app: AppHandle, state: State<'_, AppState>) -> CmdResult<usize> {
-    let c = client(&state).await?;
+pub async fn run_rules(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<usize> {
+    let c = client_for(&state, account.as_deref()).await?;
     let rules = state.prefs.lock().unwrap().rules.clone();
     let msgs = c.recent("INBOX", 500).await.map_err(err)?;
     let n = apply_rules(&c, &rules, "INBOX", &msgs).await.len();
-    let _ = app.emit("inbox-changed", ());
+    let _ = app.emit("inbox-changed", c.account().email.clone());
     Ok(n)
 }
 
 /// Inbox messages from your VIPs.
 #[tauri::command]
-pub async fn vip_messages(state: State<'_, AppState>) -> CmdResult<Vec<MessageSummary>> {
-    let c = client(&state).await?;
+pub async fn vip_messages(state: State<'_, AppState>, account: Option<String>) -> CmdResult<Vec<MessageSummary>> {
+    let c = client_for(&state, account.as_deref()).await?;
     let vips = state.prefs.lock().unwrap().vips.clone();
     c.from_any("INBOX", &vips, 300).await.map_err(err)
 }
@@ -116,6 +114,9 @@ pub struct ScheduledSend {
     /// Unix time (seconds) to send at.
     pub at: i64,
     pub message: OutgoingMessage,
+    /// Account to send from (the primary one when empty).
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -127,6 +128,9 @@ pub struct Snooze {
     pub until: i64,
     /// Where it goes back to.
     pub folder: String,
+    /// Account the message belongs to (the primary one when empty).
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -196,8 +200,8 @@ pub fn get_schedule(app: AppHandle) -> ScheduleView {
 }
 
 #[tauri::command]
-pub async fn schedule_send(app: AppHandle, state: State<'_, AppState>, mut message: OutgoingMessage, at: i64) -> CmdResult<String> {
-    let c = client(&state).await?;
+pub async fn schedule_send(app: AppHandle, state: State<'_, AppState>, account: Option<String>, mut message: OutgoingMessage, at: i64) -> CmdResult<String> {
+    let c = client_for(&state, account.as_deref()).await?;
     smtp::build(c.account(), &message).map_err(err)?;
     if at <= now() {
         return Err("Pick a time in the future".into());
@@ -207,7 +211,7 @@ pub async fn schedule_send(app: AppHandle, state: State<'_, AppState>, mut messa
         let _ = c.delete_draft(&d).await;
     }
     let id = format!("later-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-    let item = ScheduledSend { id: id.clone(), at, message };
+    let item = ScheduledSend { id: id.clone(), at, message, account: Some(c.account().email.clone()) };
     update_schedule(&app, |s| s.sends.push(item))?;
     Ok(id)
 }
@@ -242,8 +246,8 @@ pub struct SnoozeItem {
 
 /// Moves messages to the Snoozed mailbox until `until`; then they come back, unread.
 #[tauri::command]
-pub async fn snooze(app: AppHandle, state: State<'_, AppState>, folder: String, items: Vec<SnoozeItem>, until: i64) -> CmdResult<usize> {
-    let c = client(&state).await?;
+pub async fn snooze(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, items: Vec<SnoozeItem>, until: i64) -> CmdResult<usize> {
+    let c = client_for(&state, account.as_deref()).await?;
     let items: Vec<SnoozeItem> = items.into_iter().filter(|i| !i.message_id.trim().is_empty()).collect();
     if items.is_empty() {
         return Err("These messages can't be snoozed (they have no Message-ID).".into());
@@ -259,7 +263,7 @@ pub async fn snooze(app: AppHandle, state: State<'_, AppState>, folder: String, 
     update_schedule(&app, |s| {
         for i in items {
             s.snoozes.retain(|x| x.message_id != i.message_id);
-            s.snoozes.push(Snooze { message_id: i.message_id, subject: i.subject, from: i.from, until, folder: back.clone() });
+            s.snoozes.push(Snooze { message_id: i.message_id, subject: i.subject, from: i.from, until, folder: back.clone(), account: Some(c.account().email.clone()) });
         }
     })?;
     Ok(n)
@@ -267,13 +271,17 @@ pub async fn snooze(app: AppHandle, state: State<'_, AppState>, folder: String, 
 
 /// Brings a snoozed message back now.
 #[tauri::command]
-pub async fn unsnooze(app: AppHandle, state: State<'_, AppState>, message_id: String) -> CmdResult<()> {
-    let c = client(&state).await?;
+pub async fn unsnooze(app: AppHandle, state: State<'_, AppState>, account: Option<String>, message_id: String) -> CmdResult<()> {
+    let c = client_for(&state, account.as_deref()).await?;
     let entry = load_schedule(&app).snoozes.into_iter().find(|s| s.message_id == message_id);
+    let c = match entry.as_ref().and_then(|e| e.account.clone()) {
+        Some(a) => client_for(&state, Some(&a)).await.unwrap_or(c),
+        None => c,
+    };
     let back = entry.map(|e| e.folder).unwrap_or_else(|| "INBOX".into());
     bring_back(&c, &message_id, &back).await.map_err(err)?;
     update_schedule(&app, |s| s.snoozes.retain(|x| x.message_id != message_id))?;
-    let _ = app.emit("inbox-changed", ());
+    let _ = app.emit("inbox-changed", c.account().email.clone());
     Ok(())
 }
 
@@ -294,7 +302,9 @@ fn tick_soon(app: &AppHandle) {
 /// Sends what's due and returns snoozed mail whose time has come.
 async fn tick(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let Some(c): Option<Arc<ImapClient>> = state.client.read().await.clone() else { return };
+    if state.clients.read().await.is_empty() {
+        return;
+    }
     let t = now();
     let due = match update_schedule(app, |s| {
         let (due, keep): (Vec<_>, Vec<_>) = s.sends.drain(..).partition(|x| x.at <= t);
@@ -305,7 +315,10 @@ async fn tick(app: &AppHandle) {
         Err(_) => return,
     };
     for item in due {
-        let result = deliver(c.clone(), item.id.clone(), item.message.clone()).await;
+        let result = match client_for(&state, item.account.as_deref()).await {
+            Ok(c) => deliver(c, item.id.clone(), item.message.clone()).await,
+            Err(e) => crate::SendResult { id: item.id.clone(), error: Some(e), ..Default::default() },
+        };
         if let Some(e) = &result.error {
             // Put it back so it isn't lost, and say so.
             let mut again = item.clone();
@@ -317,12 +330,13 @@ async fn tick(app: &AppHandle) {
     }
     let back: Vec<Snooze> = load_schedule(app).snoozes.into_iter().filter(|s| s.until <= t).collect();
     for s in back {
+        let Ok(c) = client_for(&state, s.account.as_deref()).await else { continue };
         if bring_back(&c, &s.message_id, &s.folder).await.is_ok() {
             let _ = update_schedule(app, |sch| sch.snoozes.retain(|x| x.message_id != s.message_id));
             if !window_is_active(app) && state.prefs.lock().unwrap().notifications {
                 notify(app, &format!("Back from snooze: {}", s.from.split('<').next().unwrap_or("").trim()), &s.subject, None);
             }
-            let _ = app.emit("inbox-changed", ());
+            let _ = app.emit("inbox-changed", c.account().email.clone());
         }
     }
 }

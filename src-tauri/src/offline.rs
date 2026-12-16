@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::{AppState, CmdResult, client};
+use crate::{AppState, CmdResult, client_for};
 
 /// Bodies kept per mailbox; older ones are pruned.
 const BODIES_PER_FOLDER: usize = 400;
@@ -57,10 +57,8 @@ fn write<T: Serialize>(path: PathBuf, value: &T) {
     }
 }
 
-async fn dir_for(app: &AppHandle) -> Option<PathBuf> {
-    let state = app.state::<AppState>();
-    let c = state.client.read().await.clone()?;
-    account_dir(app, &c.account().email)
+async fn dir_for(app: &AppHandle, email: &str) -> Option<PathBuf> {
+    account_dir(app, email)
 }
 
 /// Tells the window whether we're online, when it changes.
@@ -70,39 +68,39 @@ pub fn set_online(app: &AppHandle, online: bool) {
     }
 }
 
-pub async fn save_folders(app: &AppHandle, folders: &[Folder]) {
+pub async fn save_folders(app: &AppHandle, email: &str, folders: &[Folder]) {
     set_online(app, true);
     if !enabled(app) { return; }
-    if let Some(d) = dir_for(app).await {
+    if let Some(d) = dir_for(app, email).await {
         write(d.join("folders.json"), &folders);
     }
 }
 
-pub async fn load_folders(app: &AppHandle) -> Option<Vec<Folder>> {
+pub async fn load_folders(app: &AppHandle, email: &str) -> Option<Vec<Folder>> {
     if !enabled(app) { return None; }
-    read(dir_for(app).await?.join("folders.json"))
+    read(dir_for(app, email).await?.join("folders.json"))
 }
 
-pub async fn save_list(app: &AppHandle, page: &MessagePage) {
+pub async fn save_list(app: &AppHandle, email: &str, page: &MessagePage) {
     set_online(app, true);
     if !enabled(app) || page.page != 0 { return; }
-    if let Some(d) = dir_for(app).await {
+    if let Some(d) = dir_for(app, email).await {
         write(d.join("lists").join(format!("{}.json", hex(&page.folder))), page);
     }
 }
 
-pub async fn load_list(app: &AppHandle, folder: &str) -> Option<MessagePage> {
+pub async fn load_list(app: &AppHandle, email: &str, folder: &str) -> Option<MessagePage> {
     if !enabled(app) { return None; }
-    read(dir_for(app).await?.join("lists").join(format!("{}.json", hex(folder))))
+    read(dir_for(app, email).await?.join("lists").join(format!("{}.json", hex(folder))))
 }
 
 fn body_path(d: &std::path::Path, folder: &str, uid: u32) -> PathBuf {
     d.join("bodies").join(hex(folder)).join(format!("{uid}.json"))
 }
 
-pub async fn save_bodies(app: &AppHandle, bodies: Vec<MessageDetail>) {
+pub async fn save_bodies(app: &AppHandle, email: &str, bodies: Vec<MessageDetail>) {
     if bodies.is_empty() || !enabled(app) { return; }
-    let Some(d) = dir_for(app).await else { return };
+    let Some(d) = dir_for(app, email).await else { return };
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let mut folders = std::collections::HashSet::new();
         for b in &bodies {
@@ -134,9 +132,9 @@ fn prune(dir: &std::path::Path) {
     }
 }
 
-pub async fn load_body(app: &AppHandle, folder: &str, uid: u32) -> Option<MessageDetail> {
+pub async fn load_body(app: &AppHandle, email: &str, folder: &str, uid: u32) -> Option<MessageDetail> {
     if !enabled(app) { return None; }
-    read(body_path(&dir_for(app).await?, folder, uid))
+    read(body_path(&dir_for(app, email).await?, folder, uid))
 }
 
 /// Removes this account's saved mail and contacts (on sign-out, or from Settings).
@@ -149,18 +147,20 @@ pub fn clear(app: &AppHandle, email: &str) {
 // ---------- commands ----------
 
 #[tauri::command]
-pub async fn cached_folders(app: AppHandle) -> Option<Vec<Folder>> {
-    load_folders(&app).await
+pub async fn cached_folders(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<Option<Vec<Folder>>> {
+    let c = client_for(&state, account.as_deref()).await?;
+    Ok(load_folders(&app, &c.account().email).await)
 }
 
 #[tauri::command]
-pub async fn cached_list(app: AppHandle, folder: String) -> Option<MessagePage> {
-    load_list(&app, &folder).await
+pub async fn cached_list(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String) -> CmdResult<Option<MessagePage>> {
+    let c = client_for(&state, account.as_deref()).await?;
+    Ok(load_list(&app, &c.account().email, &folder).await)
 }
 
 #[tauri::command]
-pub async fn clear_offline_cache(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    let c = client(&state).await?;
+pub async fn clear_offline_cache(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<()> {
+    let c = client_for(&state, account.as_deref()).await?;
     clear(&app, &c.account().email);
     Ok(())
 }
@@ -189,10 +189,13 @@ fn last_error() -> &'static std::sync::Mutex<Option<String>> {
     E.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-async fn download_contacts(app: &AppHandle) -> CmdResult<usize> {
+async fn download_contacts(app: &AppHandle, email: &str) -> CmdResult<usize> {
     let state = app.state::<AppState>();
-    let c = client(&state).await?;
+    let c = client_for(&state, Some(email)).await?;
     let account = c.account().clone();
+    if account.provider != "icloud" {
+        return Ok(0); // CardDAV contacts come from iCloud only
+    }
     match carddav::fetch_contacts(&account).await {
         Ok(list) => {
             let n = list.len();
@@ -213,8 +216,8 @@ async fn download_contacts(app: &AppHandle) -> CmdResult<usize> {
 
 /// Saved contacts, refreshed in the background when they're old.
 #[tauri::command]
-pub async fn contacts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ContactsView> {
-    let c = client(&state).await?;
+pub async fn contacts(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<ContactsView> {
+    let c = client_for(&state, account.as_deref()).await?;
     let path = contacts_file(&app, &c.account().email);
     let contacts: Vec<Contact> = path.clone().and_then(read).unwrap_or_default();
     let age = path
@@ -223,8 +226,9 @@ pub async fn contacts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<C
     let stale = age.is_none_or(|a| a > CONTACTS_MAX_AGE);
     if stale && !CONTACTS_BUSY.swap(true, Ordering::SeqCst) {
         let app2 = app.clone();
+        let email = c.account().email.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = download_contacts(&app2).await;
+            let _ = download_contacts(&app2, &email).await;
             CONTACTS_BUSY.store(false, Ordering::SeqCst);
         });
     }
@@ -232,6 +236,7 @@ pub async fn contacts(app: AppHandle, state: State<'_, AppState>) -> CmdResult<C
 }
 
 #[tauri::command]
-pub async fn refresh_contacts(app: AppHandle) -> CmdResult<usize> {
-    download_contacts(&app).await
+pub async fn refresh_contacts(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<usize> {
+    let c = client_for(&state, account.as_deref()).await?;
+    download_contacts(&app, &c.account().email).await
 }

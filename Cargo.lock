@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "halcyon-mail"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2241,6 +2241,7 @@ dependencies = [
  "lettre",
  "mail-parser",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "webpki-roots",

@@ -1,10 +1,82 @@
 "use strict";
 
-const invoke = window.__TAURI__.core.invoke;
+const rawInvoke = window.__TAURI__.core.invoke;
+
+// ---------- accounts ----------
+// Every mail command takes an optional `account` (the address). The wrapper below fills it in
+// from the account being viewed, so the rest of the UI can stay single-account. "All Inboxes"
+// uses its own folder key and encodes the account in each message's uid: (account index + 1) * 2^32 + uid.
+const ALL = "\u0000all-inboxes";
+const SHIFT = 2 ** 32;
+const ACCOUNT_CMDS = new Set(["list_folders", "list_messages", "get_message", "set_seen", "delete_message", "set_flags",
+  "search_messages", "related_messages", "attachment_data", "save_attachments", "open_attachment", "recent_headers",
+  "delete_messages", "move_messages", "empty_trash", "queue_send", "save_draft", "delete_draft", "prefetch", "run_rules",
+  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "clear_offline_cache",
+  "contacts", "refresh_contacts", "sign_out"]);
+
+const acctIndex = (email) => state.accounts.findIndex((a) => a.email.toLowerCase() === (email || "").toLowerCase());
+const encodeUid = (email, uid) => (acctIndex(email) + 1) * SHIFT + uid;
+const accountOfUid = (u) => (u >= SHIFT ? state.accounts[Math.floor(u / SHIFT) - 1]?.email : state.acct);
+const realUid = (u) => u % SHIFT;
+/** Tags summaries fetched from one account for the All Inboxes list. */
+const tagAll = (email, list) => list.map((m) => ({ ...m, uid: encodeUid(email, m.uid), _acct: email }));
+
+/** The account a message being written goes out from. */
+function composeAccount(message) {
+  const from = (message?.from_email || "").toLowerCase();
+  const own = state.accounts.find((a) => a.email.toLowerCase() === from);
+  return own?.email || composeCtx.account || state.acct;
+}
+
+async function invoke(cmd, args = {}) {
+  if (!ACCOUNT_CMDS.has(cmd)) return rawInvoke(cmd, args);
+  args = { ...args };
+  if (args.folder === ALL) {
+    args.folder = "INBOX";
+    if (cmd === "list_messages" || cmd === "search_messages") {
+      // Ask every account and merge.
+      const parts = await Promise.all(state.accounts.map((a) =>
+        rawInvoke(cmd, { ...args, account: a.email }).then((r) => [a.email, r]).catch(() => [a.email, null])));
+      if (cmd === "search_messages") return parts.flatMap(([e, r]) => (r ? tagAll(e, r) : []));
+      const messages = parts.flatMap(([e, r]) => (r ? tagAll(e, r.messages) : []));
+      messages.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+      return { folder: ALL, total: messages.length, page: 0, page_size: messages.length, messages };
+    }
+    const uids = args.uids ?? (args.items ? args.items.map((i) => i.uid) : null);
+    if (uids) {
+      // Split a batch by account.
+      const by = new Map();
+      for (const u of uids) { const a = accountOfUid(u); if (!by.has(a)) by.set(a, []); by.get(a).push(u); }
+      const results = await Promise.all([...by].map(([a, list]) => {
+        const sub = { ...args, account: a };
+        if (args.uids) sub.uids = list.map(realUid);
+        if (args.items) sub.items = args.items.filter((i) => list.includes(i.uid)).map((i) => ({ ...i, uid: realUid(i.uid) }));
+        return rawInvoke(cmd, sub);
+      }));
+      return typeof results[0] === "number" ? results.reduce((x, y) => x + y, 0) : results[0];
+    }
+    if (args.uid != null) {
+      const synthetic = args.uid;
+      args.account = accountOfUid(synthetic);
+      args.uid = realUid(synthetic);
+      const r = await rawInvoke(cmd, args);
+      if (cmd === "get_message" && r) return { ...r, uid: synthetic, folder: ALL, _acct: args.account };
+      return r;
+    }
+  }
+  if (!("account" in args)) {
+    args.account = ["queue_send", "save_draft", "schedule_send"].includes(cmd) ? composeAccount(args.message)
+      : cmd === "delete_draft" ? (composeCtx.account || state.acct)
+      : state.acct;
+  }
+  return rawInvoke(cmd, args);
+}
 const $ = (id) => document.getElementById(id);
 
 const state = {
   account: null,
+  acct: null,         // address of the account being viewed
+  accounts: [],       // [{ email, display_name, provider, provider_name }]
   folders: [],
   folder: "INBOX",
   pages: new Map(),   // folder -> { total, page, messages[] }  (kept so switching folders is instant)
@@ -90,7 +162,7 @@ const ICONS = {
   scheduled: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
 };
 
-const NICE_NAMES = { INBOX: "Inbox", "Sent Messages": "Sent", "Deleted Messages": "Trash" };
+const NICE_NAMES = { INBOX: "Inbox", "Sent Messages": "Sent", "Deleted Messages": "Trash", [ALL]: "All Inboxes" };
 
 // ---------- helpers ----------
 
@@ -187,15 +259,34 @@ $("signin-form").addEventListener("submit", async (ev) => {
   }
 });
 
-$("btn-signout").addEventListener("click", async () => {
-  closeSettings();
-  await invoke("sign_out").catch(() => {});
-  state.pages.clear(); state.details.clear(); state.account = null;
-  showSignin();
-});
+async function removeAccount(email) {
+  const others = state.accounts.filter((a) => a.email !== email);
+  const ok = await askConfirm(
+    others.length ? `Remove ${email}?` : "Sign out?",
+    "Its saved password and the mail kept on this PC for it are removed. Nothing changes in the mailbox itself.",
+    others.length ? "Remove" : "Sign Out");
+  if (!ok) return;
+  try { await invoke("sign_out", { account: email }); } catch (e) { toast(String(e)); return; }
+  acctStore.delete(email.toLowerCase());
+  if (!others.length) {
+    closeSettings();
+    state.pages.clear(); state.details.clear(); state.account = null; state.acct = null; state.accounts = [];
+    showSignin();
+    return;
+  }
+  state.accounts = others;
+  if (email === state.acct) { state.acct = null; await switchAccount(others[0].email); }
+  if (state.folder === ALL && others.length < 2) selectFolder("INBOX");
+  renderFolders();
+  renderAccountsSettings();
+}
+$("btn-signout").addEventListener("click", () => removeAccount(state.acct));
 
 async function enterApp(saved) {
   state.account = saved;
+  state.acct = saved.email;
+  try { state.accounts = await rawInvoke("list_accounts"); } catch { state.accounts = null; }
+  if (!Array.isArray(state.accounts) || !state.accounts.length) state.accounts = [{ provider_name: "iCloud", ...saved }];
   if (!settings.fromName) { settings.fromName = saved.display_name; saveSettings(); }
   $("account-email").textContent = saved.email;
   $("signin").classList.add("hidden");
@@ -214,19 +305,63 @@ async function enterApp(saved) {
   }
   loadSentIndex();
   loadSchedule();
+  // Other accounts' Inboxes, for their badges and All Inboxes.
+  for (const a of state.accounts) if (a.email !== state.acct) refreshOtherInbox(a.email);
 }
 
 // ---------- folders ----------
 
+function unreadIn(page) { return page ? page.messages.filter((m) => !m.seen).length : 0; }
+
+/** Inbox page of an account that isn't the one being viewed (kept for badges and All Inboxes). */
+function otherInbox(email) { return acctStore.get(email.toLowerCase())?.pages.get("INBOX"); }
+
 function renderFolders() {
   const nav = $("folders");
   nav.replaceChildren();
+  const multi = state.accounts.length > 1;
+  document.querySelector(".section-label").classList.toggle("hidden", multi);
+  if (multi) {
+    const all = el("div", "folder all" + (state.folder === ALL && !state.view ? " active" : ""));
+    all.innerHTML = `<svg viewBox="0 0 24 24">${ICONS.inbox}</svg>`;
+    all.append(el("span", "name", "All Inboxes"));
+    const total = state.accounts.reduce((n, a) => n + unreadIn(a.email === state.acct ? state.pages.get("INBOX") : otherInbox(a.email)), 0);
+    if (total) all.append(el("span", "badge", String(total)));
+    all.dataset.folder = ALL;
+    all.addEventListener("click", () => { if (state.folder !== ALL) selectFolder(ALL); });
+    nav.append(all);
+  }
+  for (const a of multi ? state.accounts : [{ email: state.acct }]) {
+    if (multi) {
+      const head = el("div", "account-head" + (a.email === state.acct ? " current" : ""));
+      head.append(el("span", "acct-dot"), el("span", "name", a.email));
+      head.querySelector(".acct-dot").style.background = accountColor(a.email);
+      head.title = `${a.provider_name || ""} account`;
+      head.addEventListener("click", () => switchAccount(a.email, "INBOX"));
+      nav.append(head);
+    }
+    if (a.email !== state.acct) {
+      // Other accounts: just their Inbox, with its unread count.
+      const item = el("div", "folder");
+      item.innerHTML = `<svg viewBox="0 0 24 24">${ICONS.inbox}</svg>`;
+      item.append(el("span", "name", "Inbox"));
+      const n = unreadIn(otherInbox(a.email));
+      if (n) item.append(el("span", "badge", String(n)));
+      item.addEventListener("click", () => switchAccount(a.email, "INBOX"));
+      nav.append(item);
+      continue;
+    }
+    renderAccountFolders(nav);
+  }
+}
+
+function renderAccountFolders(nav) {
   const list = state.folders.length ? state.folders : [{ name: "INBOX", role: "inbox", selectable: true }];
   for (const f of list) {
     if (!f.selectable) continue;
     const item = el("div", "folder" + (f.name === state.folder && !state.view ? " active" : ""));
     item.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[f.role] || ICONS.other}</svg>`;
-    item.append(el("span", "name", NICE_NAMES[f.name] || f.name));
+    item.append(el("span", "name", niceName(f.name)));
     const p = state.pages.get(f.name);
     const unread = p ? p.messages.filter((m) => !m.seen).length : 0;
     if (unread && f.role === "inbox") item.append(el("span", "badge", String(unread)));
@@ -261,7 +396,7 @@ function selectFolder(name) {
   state.search.results = null;
   state.search.label = "";
   state.view = null;
-  $("folder-title").textContent = NICE_NAMES[name] || name;
+  $("folder-title").textContent = niceName(name);
   renderFolders();
   showEmptyReader();
   const cached = state.pages.get(name);
@@ -269,7 +404,7 @@ function selectFolder(name) {
   else {
     renderSkeleton();
     // Show the copy saved on this PC while the live list loads.
-    invoke("cached_list", { folder: name }).then((page) => {
+    if (name !== ALL) invoke("cached_list", { folder: name }).then((page) => {
       if (!page || state.pages.get(name) || state.folder !== name) return;
       state.pages.set(name, { total: page.total, page: 0, messages: page.messages });
       renderList();
@@ -307,6 +442,7 @@ async function checkMail() {
   if (!state.account) return;
   await loadFolder("INBOX");
   if (state.folder !== "INBOX") loadFolder(state.folder);
+  for (const a of state.accounts) if (a.email !== state.acct) refreshOtherInbox(a.email);
 }
 
 function reportUnread() {
@@ -323,10 +459,23 @@ function showPushStatus(status) {
 }
 
 let refreshTimer = null;
-window.__TAURI__.event.listen("inbox-changed", () => {
+const otherTimers = new Map();
+window.__TAURI__.event.listen("inbox-changed", (ev) => {
+  const email = typeof ev.payload === "string" ? ev.payload : null;
+  if (email && state.acct && email.toLowerCase() !== state.acct.toLowerCase()) {
+    clearTimeout(otherTimers.get(email));
+    otherTimers.set(email, setTimeout(() => {
+      refreshOtherInbox(email).then(() => { if (state.folder === ALL) loadFolder(ALL); });
+    }, 250));
+    return;
+  }
   // Coalesce bursts (new mail + flag changes) into one refresh.
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => { if (state.account) loadFolder("INBOX"); }, 250);
+  refreshTimer = setTimeout(() => {
+    if (!state.account) return;
+    loadFolder("INBOX");
+    if (state.folder === ALL) loadFolder(ALL);
+  }, 250);
 });
 window.__TAURI__.event.listen("push-status", (ev) => showPushStatus(ev.payload));
 
@@ -403,7 +552,7 @@ function computeRows() {
   const msgs = baseMessages().slice().sort((SORTS[settings.sort] || SORTS["date-desc"])[1]);
   const rows = [];
   state.rowOf = new Map();
-  if (settings.conversations && !isDraftsFolder(state.folder)) {
+  if (settings.conversations && !isDraftsFolder(state.folder) && state.folder !== ALL) {
     const groupOf = groupConversations(msgs);
     const seen = new Set();
     for (const m of msgs) {
@@ -442,10 +591,16 @@ function renderList() {
     const unread = r.members.some((m) => !m.seen);
     const row = el("div", "row" + (unread ? " unread" : "") + (isSelected(r.uid) ? " selected" : ""));
     row.dataset.uid = r.uid;
-    row.draggable = true;
+    row.draggable = state.folder !== ALL; // mailboxes differ per account
     const top = el("div", "top");
     const fromEl = el("span", "from", r.members.length > 1 ? rowSenders(r) : displayName(latest.from));
     if (r.members.some((m) => isVip(m.from))) fromEl.prepend(el("span", "vip-star", "★"));
+    if (latest._acct) {
+      const dot = el("span", "acct-dot");
+      dot.style.background = accountColor(latest._acct);
+      dot.title = latest._acct;
+      fromEl.prepend(dot);
+    }
     top.append(fromEl);
     if (r.members.length > 1) top.append(el("span", "count", String(r.members.length)));
     const snoozed = folderRole(state.folder) === "snoozed" && state.schedule.snoozes.find((z) => bareId(z.message_id) === bareId(latest.message_id));
@@ -590,7 +745,7 @@ function renderBulkPane() {
   add(anyUnread ? "Mark as Read" : "Mark as Unread", () => setFlagFor(uids, "seen", anyUnread));
   add(anyUnflagged ? "Flag" : "Unflag", () => setFlagFor(uids, "flagged", anyUnflagged));
   if (folderRole(state.folder) !== "snoozed") add("Snooze…", (ev) => { const r = ev.currentTarget.getBoundingClientRect(); showMenu(snoozeItems(uids), r.left, r.bottom + 4); });
-  add("Move to…", (ev) => { const r = ev.currentTarget.getBoundingClientRect(); showMenu(moveItems(uids), r.left, r.bottom + 4); });
+  if (state.folder !== ALL) add("Move to…", (ev) => { const r = ev.currentTarget.getBoundingClientRect(); showMenu(moveItems(uids), r.left, r.bottom + 4); });
   add(folderRole(state.folder) === "trash" ? "Delete Permanently" : "Delete", () => deleteSelected(), "danger");
   box.append(actions, el("div", "muted small", "Tip: drag them onto a mailbox to move them. Esc clears the selection."));
   $("reader").replaceChildren(box);
@@ -756,6 +911,10 @@ function insertConvCard(it) {
 
 const sentIndex = { folder: null, msgs: [], ready: false, loading: null, olderCache: new Map() };
 const SENT_INDEX_SIZE = 300;
+
+function resetSentIndex() {
+  Object.assign(sentIndex, { folder: null, msgs: [], ready: false, loading: null, olderCache: new Map() });
+}
 
 function loadSentIndex() {
   const sent = state.folders.find((f) => f.role === "sent")?.name;
@@ -1041,9 +1200,9 @@ function linkify(html) {
 // ---------- actions ----------
 
 function folderRole(name) {
-  return state.folders.find((f) => f.name === name)?.role || (name === "INBOX" ? "inbox" : "other");
+  return state.folders.find((f) => f.name === name)?.role || (name === "INBOX" || name === ALL ? "inbox" : "other");
 }
-function niceName(name) { return NICE_NAMES[name] || name; }
+function niceName(name) { return NICE_NAMES[name] || name.replace(/^\[(Gmail|Google Mail)\]\//, ""); }
 
 /** Take messages out of the list right away, then do the work on the server (put them back if it fails). */
 async function removeMessages(uids, cmd, extra, doneText) {
@@ -1249,7 +1408,7 @@ $("list").addEventListener("contextmenu", (ev) => {
       ? { label: "Unsnooze Now", icon: ICONS.snoozed, action: () => unsnoozeUids(uids) }
       : { label: "Snooze", icon: ICONS.snoozed, submenu: snoozeItems(uids) },
     { sep: true },
-    { label: "Move to", icon: ICONS.other, submenu: moveItems(uids) },
+    ...(state.folder === ALL ? [] : [{ label: "Move to", icon: ICONS.other, submenu: moveItems(uids) }]),
     ...(state.multi.size <= 1 && sums[0] ? senderItems(sums[0]) : []),
     { sep: true },
     { label: inTrash ? "Delete Permanently" : "Delete", danger: true, icon: '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>', action: () => deleteSelected(uids) },
@@ -1415,6 +1574,8 @@ function newDraftId() {
 
 function openCompose(opts) {
   composeCtx = { draftId: opts.draftId || newDraftId(), dirty: false, ...opts };
+  // Replies, forwards and drafts go out from the account the message belongs to.
+  composeCtx.account = opts.account || ((opts.inReplyTo || opts.attachSource || opts.draftId) && state.current?._acct) || state.acct;
   $("compose-title").textContent = opts.title || "New Message";
   $("c-to").value = opts.to || "";
   $("c-cc").value = opts.cc || "";
@@ -1751,6 +1912,7 @@ document.addEventListener("keydown", (ev) => {
       break;
     }
     case "m": {
+      if (state.folder === ALL) break;
       const r = $("list").querySelector(".row.selected")?.getBoundingClientRect() || { left: 300, bottom: 120 };
       showMenu(moveItems(selectedUids()), r.left + 40, r.bottom);
       break;
@@ -1773,6 +1935,7 @@ function openSettings() {
   invoke("get_push_status").then(showPushStatus).catch(() => {});
   renderRules();
   renderVipSettings();
+  renderAccountsSettings();
   $("settings").classList.remove("hidden");
 }
 
@@ -1885,9 +2048,15 @@ $("btn-sort").addEventListener("click", (ev) => {
 // ---------- clicking a notification opens the message ----------
 
 window.__TAURI__.event.listen("open-message", async (ev) => {
-  const { folder, uid } = ev.payload;
+  let { folder, uid, account } = ev.payload;
   if (!$("compose").classList.contains("hidden")) return; // don't interrupt writing
   if (state.search.query) clearSearch();
+  if (state.folder === ALL && folder === "INBOX" && account) {
+    folder = ALL;
+    uid = encodeUid(account, uid);
+  } else if (account && account.toLowerCase() !== (state.acct || "").toLowerCase()) {
+    await switchAccount(account, folder);
+  }
   if (state.folder !== folder) selectFolder(folder);
   await loadFolder(folder);
   const row = state.rowOf.get(uid);
@@ -2157,8 +2326,10 @@ function parseAliases() {
 function myAddresses() {
   const out = [];
   const add = (e) => { e = (e || "").trim().toLowerCase(); if (e && !out.includes(e)) out.push(e); };
+  add(composeCtx?.account || state.account?.email);
   add(state.account?.email);
   add(settings.fromEmail);
+  for (const a of state.accounts) add(a.email);
   parseAliases().forEach(add);
   for (const m of sentIndex.msgs || []) add(emailOf(m.from));
   return out;
@@ -2178,7 +2349,9 @@ function fromFor(m) {
 function renderFromPicker(choice, extra) {
   const sel = $("c-from");
   const mine = myAddresses();
-  const def = (settings.fromEmail || state.account?.email || "").toLowerCase();
+  const primary = state.accounts[0]?.email;
+  const ctxAcct = composeCtx.account || state.account?.email;
+  const def = ((ctxAcct && ctxAcct !== primary ? ctxAcct : settings.fromEmail || ctxAcct) || "").toLowerCase();
   const opts = [...mine];
   for (const e of extra) if (!opts.includes(e)) opts.push(e);
   sel.replaceChildren();
@@ -2695,3 +2868,156 @@ for (const id of ["c-to", "c-cc", "c-bcc"]) {
     }
   });
 }
+
+
+// ---------- several accounts ----------
+
+/** Each account's folders, lists and bodies, kept while another account is shown. */
+const acctStore = new Map();
+
+function accountColor(email) {
+  let h = 0;
+  for (const c of (email || "").toLowerCase()) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return `hsl(${h % 360} 55% 55%)`;
+}
+
+function stashAccount() {
+  if (!state.acct) return;
+  acctStore.set(state.acct.toLowerCase(), { folders: state.folders, pages: state.pages, details: state.details });
+}
+
+/** Shows another account (its Inbox by default). */
+async function switchAccount(email, folder = "INBOX") {
+  if (!email) return;
+  if (email.toLowerCase() === (state.acct || "").toLowerCase()) {
+    if (state.folder !== folder || state.view) selectFolder(folder);
+    return;
+  }
+  stashAccount();
+  const saved = acctStore.get(email.toLowerCase());
+  state.acct = email;
+  state.account = state.accounts.find((a) => a.email === email) || { email, display_name: "" };
+  state.folders = saved?.folders || [];
+  state.pages = saved?.pages || new Map();
+  state.details = saved?.details || new Map();
+  $("account-email").textContent = email;
+  resetSentIndex();
+  selectFolder(folder);
+  if (!state.folders.length) {
+    try { const f = await invoke("cached_folders"); if (Array.isArray(f) && f.length && !state.folders.length) { state.folders = f; renderFolders(); } } catch {}
+  }
+  invoke("list_folders").then((f) => { if (state.acct === email) { state.folders = f; renderFolders(); if (!sentIndex.ready) loadSentIndex(); } }).catch(() => {});
+  loadSentIndex();
+  loadContacts();
+}
+
+/** Keeps the Inbox of accounts that aren't shown up to date (badges, All Inboxes). */
+async function refreshOtherInbox(email) {
+  if (email.toLowerCase() === (state.acct || "").toLowerCase()) return loadFolder("INBOX");
+  try {
+    const page = await rawInvoke("list_messages", { account: email, folder: "INBOX", page: 0 });
+    const key = email.toLowerCase();
+    if (!acctStore.has(key)) acctStore.set(key, { folders: [], pages: new Map(), details: new Map() });
+    acctStore.get(key).pages.set("INBOX", { total: page.total, page: 0, messages: page.messages });
+    renderFolders();
+  } catch { /* offline or signed out */ }
+}
+
+async function loadAccounts() {
+  try { const a = await rawInvoke("list_accounts"); if (Array.isArray(a)) state.accounts = a; } catch { /* keep */ }
+  if (state.acct && !state.accounts.some((a) => a.email === state.acct) && state.accounts.length) {
+    switchAccount(state.accounts[0].email);
+  }
+  renderFolders();
+  renderAccountsSettings();
+}
+window.__TAURI__.event.listen("accounts-changed", () => loadAccounts());
+
+// ---------- Settings › Accounts ----------
+
+const PROVIDERS = [
+  ["icloud", "iCloud", "https://account.apple.com", "Apple ID › Sign-In and Security › App-Specific Passwords"],
+  ["gmail", "Gmail", "https://myaccount.google.com/apppasswords", "Google Account › Security › App passwords (needs 2-Step Verification)"],
+  ["yahoo", "Yahoo Mail", "https://login.yahoo.com/account/security", "Yahoo Account Security › Generate app password"],
+  ["fastmail", "Fastmail", "https://app.fastmail.com/settings/security/apps", "Settings › Privacy & Security › App passwords"],
+  ["imap", "Other (IMAP)", "", "Use the password or app password your provider gives mail apps"],
+];
+
+function renderAccountsSettings() {
+  const box = $("accounts-list");
+  if (!box) return;
+  box.replaceChildren();
+  state.accounts.forEach((a, i) => {
+    const row = el("div", "setting acct-row");
+    const dot = el("span", "acct-dot");
+    dot.style.background = accountColor(a.email);
+    const text = el("div", "acct-text");
+    text.append(el("div", "acct-email", a.email), el("div", "muted small", `${a.provider_name}${i === 0 ? " · main account" : ""}`));
+    const rm = el("button", "btn secondary small-btn", state.accounts.length > 1 ? "Remove" : "Sign Out");
+    rm.type = "button";
+    rm.addEventListener("click", () => removeAccount(a.email));
+    row.append(dot, text, rm);
+    box.append(row);
+  });
+}
+
+function providerHelp() {
+  const p = PROVIDERS.find((x) => x[0] === $("na-provider").value) || PROVIDERS[0];
+  $("na-servers").classList.toggle("hidden", p[0] !== "imap");
+  const help = $("na-help");
+  help.replaceChildren(el("span", null, `App password: ${p[3]}. `));
+  if (p[2]) {
+    const a = el("button", "link-btn", "Open the page");
+    a.type = "button";
+    a.addEventListener("click", () => openExternal(p[2]));
+    help.append(a);
+  }
+}
+
+$("na-provider").replaceChildren(...PROVIDERS.map(([v, name]) => { const o = el("option", null, name); o.value = v; return o; }));
+$("na-provider").addEventListener("change", providerHelp);
+$("na-email").addEventListener("change", () => {
+  const d = ($("na-email").value.split("@")[1] || "").toLowerCase();
+  const guess = /^(gmail|googlemail)\.com$/.test(d) ? "gmail" : /^(yahoo\.|ymail\.com|rocketmail\.com)/.test(d) ? "yahoo"
+    : /^fastmail\./.test(d) ? "fastmail" : /^(icloud|me|mac)\.com$/.test(d) ? "icloud" : null;
+  if (guess) { $("na-provider").value = guess; providerHelp(); }
+  if (/^(outlook|hotmail|live|msn)\./.test(d)) $("na-error").textContent = "Outlook.com accounts need Microsoft sign-in, which is coming in the next update.";
+  else $("na-error").textContent = "";
+});
+$("btn-add-account").addEventListener("click", () => {
+  $("add-account").classList.toggle("hidden");
+  providerHelp();
+  $("na-email").focus();
+});
+$("na-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = $("na-submit");
+  btn.disabled = true; btn.textContent = "Signing in…";
+  $("na-error").textContent = "";
+  const provider = $("na-provider").value;
+  try {
+    const saved = await rawInvoke("sign_in", {
+      email: $("na-email").value,
+      displayName: $("na-name").value || settings.fromName || "",
+      password: $("na-pass").value,
+      provider,
+      imapHost: provider === "imap" ? $("na-imap").value : null,
+      imapPort: provider === "imap" ? Number($("na-imap-port").value) || 993 : null,
+      smtpHost: provider === "imap" ? $("na-smtp").value : null,
+      smtpPort: provider === "imap" ? Number($("na-smtp-port").value) || 587 : null,
+      login: $("na-login").value || null,
+    });
+    $("na-pass").value = "";
+    $("na-form").reset();
+    $("add-account").classList.add("hidden");
+    state.accounts = await rawInvoke("list_accounts");
+    renderAccountsSettings();
+    renderFolders();
+    refreshOtherInbox(saved.email);
+    toast(`Added ${saved.email}`);
+  } catch (e) {
+    $("na-error").textContent = String(e);
+  } finally {
+    btn.disabled = false; btn.textContent = "Add Account";
+  }
+});

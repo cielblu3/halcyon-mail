@@ -58,8 +58,10 @@ impl Default for Prefs {
 
 #[derive(Default)]
 struct AppState {
-    client: RwLock<Option<Arc<ImapClient>>>,
-    watcher: StdMutex<Option<JoinHandle<()>>>,
+    /// Signed-in accounts; the first is the primary one.
+    clients: RwLock<Vec<Arc<ImapClient>>>,
+    /// IMAP IDLE watchers, by account address.
+    watchers: StdMutex<HashMap<String, JoinHandle<()>>>,
     prefs: StdMutex<Prefs>,
     tray: StdMutex<Option<TrayIcon>>,
     /// Last known push status, so a window opened later can show it.
@@ -91,8 +93,50 @@ fn load_prefs(app: &AppHandle) -> Prefs {
         .unwrap_or_default()
 }
 
-async fn client(state: &State<'_, AppState>) -> CmdResult<Arc<ImapClient>> {
-    state.client.read().await.clone().ok_or_else(|| "Not signed in".to_string())
+/// The account with this address, or the primary one when none is given.
+async fn client_for(state: &State<'_, AppState>, account: Option<&str>) -> CmdResult<Arc<ImapClient>> {
+    let clients = state.clients.read().await;
+    match account.filter(|a| !a.is_empty()) {
+        Some(a) => clients
+            .iter()
+            .find(|c| c.account().email.eq_ignore_ascii_case(a))
+            .cloned()
+            .ok_or_else(|| format!("{a} isn't signed in")),
+        None => clients.first().cloned().ok_or_else(|| "Not signed in".to_string()),
+    }
+}
+
+/// Saved accounts (passwords stay in Windows Credential Manager). Migrates the single-account file.
+fn load_accounts(app: &AppHandle) -> Vec<Account> {
+    let read = |name: &str| config_file(app, name).ok().and_then(|p| std::fs::read(p).ok());
+    if let Some(list) = read("accounts.json").and_then(|b| serde_json::from_slice::<Vec<Account>>(&b).ok()) {
+        return list;
+    }
+    read("account.json")
+        .and_then(|b| serde_json::from_slice::<SavedAccount>(&b).ok())
+        .map(|s| vec![Account { email: s.email, display_name: s.display_name, ..Default::default() }])
+        .unwrap_or_default()
+}
+
+fn save_accounts(app: &AppHandle, list: &[Account]) -> CmdResult<()> {
+    std::fs::write(config_file(app, "accounts.json")?, serde_json::to_vec_pretty(list).map_err(err)?).map_err(err)
+}
+
+#[derive(Serialize)]
+struct AccountInfo {
+    email: String,
+    display_name: String,
+    provider: String,
+    provider_name: String,
+}
+
+fn info(a: &Account) -> AccountInfo {
+    AccountInfo { email: a.email.clone(), display_name: a.display_name.clone(), provider: a.provider.clone(), provider_name: a.provider_name().to_string() }
+}
+
+#[tauri::command]
+async fn list_accounts(state: State<'_, AppState>) -> CmdResult<Vec<AccountInfo>> {
+    Ok(state.clients.read().await.iter().map(|c| info(c.account())).collect())
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -114,10 +158,12 @@ fn set_push_status(app: &AppHandle, status: &str) {
     let _ = app.emit("push-status", status);
 }
 
-/// Starts (or restarts) the IMAP IDLE watcher for the signed-in account.
+/// Starts (or restarts) the IMAP IDLE watcher for one account.
 fn start_watcher(app: &AppHandle, account: Account) {
     let state = app.state::<AppState>();
     let handle = app.clone();
+    let email = account.email.clone();
+    let key = email.to_lowercase();
     let task = tauri::async_runtime::spawn(async move {
         watch_inbox(account, move |event| match event {
             WatchEvent::Connected => set_push_status(&handle, "connected"),
@@ -126,29 +172,29 @@ fn start_watcher(app: &AppHandle, account: Account) {
                 set_push_status(&handle, "reconnecting");
             }
             WatchEvent::Changed => {
-                let _ = handle.emit("inbox-changed", ());
+                let _ = handle.emit("inbox-changed", email.clone());
             }
             WatchEvent::NewMail(msgs) => {
                 let handle2 = handle.clone();
-                tauri::async_runtime::spawn(async move { on_new_mail(handle2, msgs).await });
+                let email2 = email.clone();
+                tauri::async_runtime::spawn(async move { on_new_mail(handle2, email2, msgs).await });
             }
         })
         .await
     });
-    let mut slot = state.watcher.lock().unwrap();
-    if let Some(old) = slot.replace(task) {
+    if let Some(old) = state.watchers.lock().unwrap().insert(key, task) {
         old.abort();
     }
 }
 
 /// New Inbox mail: run the rules, then notify (only for VIPs if that's set).
-async fn on_new_mail(handle: AppHandle, msgs: Vec<mail_core::MessageSummary>) {
+async fn on_new_mail(handle: AppHandle, account: String, msgs: Vec<mail_core::MessageSummary>) {
     let (rules, vips, vip_only) = {
         let state = handle.state::<AppState>();
         let p = state.prefs.lock().unwrap();
         (p.rules.clone(), p.vips.clone(), p.vip_only)
     };
-    let client = handle.state::<AppState>().client.read().await.clone();
+    let client = client_for(&handle.state::<AppState>(), Some(&account)).await.ok();
     let mut msgs = msgs;
     if let Some(c) = client {
         if rules.iter().any(|r| r.enabled) {
@@ -159,7 +205,7 @@ async fn on_new_mail(handle: AppHandle, msgs: Vec<mail_core::MessageSummary>) {
     if vip_only {
         msgs.retain(|m| automation::is_vip(&vips, m));
     }
-    let _ = handle.emit("inbox-changed", ());
+    let _ = handle.emit("inbox-changed", account.clone());
     if msgs.is_empty() {
         return;
     }
@@ -178,47 +224,65 @@ async fn on_new_mail(handle: AppHandle, msgs: Vec<mail_core::MessageSummary>) {
                             msgs.iter().take(3).map(sender).collect::<Vec<_>>().join(", "),
                         )
                     };
-                    let target = msgs.first().map(|m| OpenTarget { folder: "INBOX".into(), uid: m.uid });
+                    let target = msgs.first().map(|m| OpenTarget { account: account.clone(), folder: "INBOX".into(), uid: m.uid });
                     notify(&handle, &title, &body, target);
                 }
         }
     }
 }
 
-fn stop_watcher(app: &AppHandle) {
-    if let Some(t) = app.state::<AppState>().watcher.lock().unwrap().take() {
-        t.abort();
+/// Stops one account's watcher, or all of them.
+fn stop_watcher(app: &AppHandle, email: Option<&str>) {
+    let state = app.state::<AppState>();
+    let mut w = state.watchers.lock().unwrap();
+    match email {
+        Some(e) => {
+            if let Some(t) = w.remove(&e.to_lowercase()) {
+                t.abort();
+            }
+        }
+        None => w.drain().for_each(|(_, t)| t.abort()),
     }
-    set_push_status(app, "off");
+    if w.is_empty() {
+        set_push_status(app, "off");
+    }
 }
 
-/// Restores the saved account on start-up. Returns None when the user must sign in.
+/// Restores the saved accounts on start-up. Returns None when the user must sign in.
 #[tauri::command]
 async fn restore_session(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<SavedAccount>> {
-    if let Some(c) = state.client.read().await.as_ref() {
+    if let Some(c) = state.clients.read().await.first() {
         // Already running (window reopened from the tray).
         let a = c.account();
         return Ok(Some(SavedAccount { email: a.email.clone(), display_name: a.display_name.clone() }));
     }
-    let path = config_file(&app, "account.json")?;
-    let Ok(bytes) = std::fs::read(&path) else { return Ok(None) };
-    let saved: SavedAccount = serde_json::from_slice(&bytes).map_err(err)?;
-    let Some(password) = secrets::load_password(&saved.email).map_err(err)? else {
-        return Ok(None);
-    };
-    let account = Account { email: saved.email.clone(), display_name: saved.display_name.clone(), password };
-    start_watcher(&app, account.clone());
-    *state.client.write().await = Some(Arc::new(ImapClient::new(account)));
-    Ok(Some(saved))
+    let mut clients = Vec::new();
+    for mut account in load_accounts(&app) {
+        let Some(password) = secrets::load_password(&account.email).map_err(err)? else { continue };
+        account.password = password;
+        start_watcher(&app, account.clone());
+        clients.push(Arc::new(ImapClient::new(account)));
+    }
+    let primary = clients.first().map(|c| SavedAccount { email: c.account().email.clone(), display_name: c.account().display_name.clone() });
+    *state.clients.write().await = clients;
+    Ok(primary)
 }
 
+/// Signs in to an account: the first one, or another one added from Settings.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sign_in(
     app: AppHandle,
     state: State<'_, AppState>,
     email: String,
     display_name: String,
     password: String,
+    provider: Option<String>,
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    login: Option<String>,
 ) -> CmdResult<SavedAccount> {
     let email = email.trim().to_string();
     let password: String = password.chars().filter(|c| !c.is_whitespace()).collect();
@@ -227,37 +291,61 @@ async fn sign_in(
     } else {
         display_name.trim().to_string()
     };
-    let account = Account { email: email.clone(), display_name: display_name.clone(), password: password.clone() };
+    if state.clients.read().await.iter().any(|c| c.account().email.eq_ignore_ascii_case(&email)) {
+        return Err(format!("{email} is already added"));
+    }
+    let provider = provider.filter(|p| !p.is_empty()).unwrap_or_else(|| mail_core::account::guess_provider(&email).to_string());
+    let mut account = Account::with_preset(&email, &display_name, &password, &provider);
+    if provider == "imap" {
+        account.provider = "imap".into();
+        account.imap_host = imap_host.filter(|h| !h.trim().is_empty()).ok_or("Enter the IMAP server")?.trim().to_string();
+        account.imap_port = imap_port.unwrap_or(993);
+        account.smtp_host = smtp_host.filter(|h| !h.trim().is_empty()).ok_or("Enter the SMTP server")?.trim().to_string();
+        account.smtp_port = smtp_port.unwrap_or(587);
+        account.save_sent = true;
+    }
+    account.login = login.filter(|l| !l.trim().is_empty());
     let client = ImapClient::new(account.clone());
     client.check_login().await.map_err(err)?;
     secrets::save_password(&email, &password).map_err(err)?;
-    let saved = SavedAccount { email, display_name };
-    std::fs::write(config_file(&app, "account.json")?, serde_json::to_vec_pretty(&saved).map_err(err)?).map_err(err)?;
-    *state.client.write().await = Some(Arc::new(client));
+    let mut list = load_accounts(&app);
+    list.retain(|a| !a.email.eq_ignore_ascii_case(&email));
+    list.push(Account { password: String::new(), ..account.clone() });
+    save_accounts(&app, &list)?;
+    state.clients.write().await.push(Arc::new(client));
     start_watcher(&app, account);
-    Ok(saved)
+    let _ = app.emit("accounts-changed", ());
+    Ok(SavedAccount { email, display_name })
 }
 
+/// Removes an account (the primary one when none is given). Its password and saved mail go too.
 #[tauri::command]
-async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    stop_watcher(&app);
-    if let Some(c) = state.client.write().await.take() {
-        offline::clear(&app, &c.account().email);
-        c.logout().await;
-        secrets::delete_password(&c.account().email).map_err(err)?;
-    }
+async fn sign_out(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<()> {
+    let c = client_for(&state, account.as_deref()).await?;
+    let email = c.account().email.clone();
+    stop_watcher(&app, Some(&email));
+    state.clients.write().await.retain(|x| !x.account().email.eq_ignore_ascii_case(&email));
+    offline::clear(&app, &email);
+    c.logout().await;
+    secrets::delete_password(&email).map_err(err)?;
+    let mut list = load_accounts(&app);
+    list.retain(|a| !a.email.eq_ignore_ascii_case(&email));
+    save_accounts(&app, &list)?;
     let _ = std::fs::remove_file(config_file(&app, "account.json")?);
+    let _ = app.emit("accounts-changed", ());
     Ok(())
 }
 
 #[tauri::command]
-async fn list_folders(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Vec<Folder>> {
-    match client(&state).await?.folders().await {
+async fn list_folders(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<Vec<Folder>> {
+    let c = client_for(&state, account.as_deref()).await?;
+    let email = c.account().email.clone();
+    match c.folders().await {
         Ok(f) => {
-            offline::save_folders(&app, &f).await;
+            offline::save_folders(&app, &email, &f).await;
             Ok(f)
         }
-        Err(e) => match offline::load_folders(&app).await {
+        Err(e) => match offline::load_folders(&app, &email).await {
             Some(f) => {
                 offline::set_online(&app, false);
                 Ok(f)
@@ -268,13 +356,15 @@ async fn list_folders(app: AppHandle, state: State<'_, AppState>) -> CmdResult<V
 }
 
 #[tauri::command]
-async fn list_messages(app: AppHandle, state: State<'_, AppState>, folder: String, page: u32) -> CmdResult<MessagePage> {
-    match client(&state).await?.list_messages(&folder, page, PAGE_SIZE).await {
+async fn list_messages(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, page: u32) -> CmdResult<MessagePage> {
+    let c = client_for(&state, account.as_deref()).await?;
+    let email = c.account().email.clone();
+    match c.list_messages(&folder, page, PAGE_SIZE).await {
         Ok(p) => {
-            offline::save_list(&app, &p).await;
+            offline::save_list(&app, &email, &p).await;
             Ok(p)
         }
-        Err(e) => match (page, offline::load_list(&app, &folder).await) {
+        Err(e) => match (page, offline::load_list(&app, &email, &folder).await) {
             (0, Some(p)) => {
                 offline::set_online(&app, false);
                 Ok(p)
@@ -285,14 +375,16 @@ async fn list_messages(app: AppHandle, state: State<'_, AppState>, folder: Strin
 }
 
 #[tauri::command]
-async fn get_message(app: AppHandle, state: State<'_, AppState>, folder: String, uid: u32) -> CmdResult<MessageDetail> {
-    match client(&state).await?.get_message(&folder, uid).await {
+async fn get_message(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32) -> CmdResult<MessageDetail> {
+    let c = client_for(&state, account.as_deref()).await?;
+    let email = c.account().email.clone();
+    match c.get_message(&folder, uid).await {
         Ok(d) => {
             offline::set_online(&app, true);
-            offline::save_bodies(&app, vec![d.clone()]).await;
+            offline::save_bodies(&app, &email, vec![d.clone()]).await;
             Ok(d)
         }
-        Err(e) => match offline::load_body(&app, &folder, uid).await {
+        Err(e) => match offline::load_body(&app, &email, &folder, uid).await {
             Some(d) => {
                 offline::set_online(&app, false);
                 Ok(d)
@@ -303,33 +395,33 @@ async fn get_message(app: AppHandle, state: State<'_, AppState>, folder: String,
 }
 
 #[tauri::command]
-async fn set_seen(state: State<'_, AppState>, folder: String, uid: u32, seen: bool) -> CmdResult<()> {
-    client(&state).await?.set_seen(&folder, uid, seen).await.map_err(err)
+async fn set_seen(state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32, seen: bool) -> CmdResult<()> {
+    client_for(&state, account.as_deref()).await?.set_seen(&folder, uid, seen).await.map_err(err)
 }
 
 #[tauri::command]
-async fn delete_message(state: State<'_, AppState>, folder: String, uid: u32) -> CmdResult<()> {
-    client(&state).await?.delete(&folder, uid).await.map_err(err)
+async fn delete_message(state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32) -> CmdResult<()> {
+    client_for(&state, account.as_deref()).await?.delete(&folder, uid).await.map_err(err)
 }
 
 #[tauri::command]
-async fn set_flags(state: State<'_, AppState>, folder: String, uids: Vec<u32>, flag: String, on: bool) -> CmdResult<()> {
+async fn set_flags(state: State<'_, AppState>, account: Option<String>, folder: String, uids: Vec<u32>, flag: String, on: bool) -> CmdResult<()> {
     let flag = match flag.as_str() {
         "seen" => "\\Seen",
         "flagged" => "\\Flagged",
         _ => return Err("unknown flag".into()),
     };
-    client(&state).await?.set_flag(&folder, &uids, flag, on).await.map_err(err)
+    client_for(&state, account.as_deref()).await?.set_flag(&folder, &uids, flag, on).await.map_err(err)
 }
 
 #[tauri::command]
-async fn search_messages(state: State<'_, AppState>, folder: String, query: String) -> CmdResult<Vec<mail_core::MessageSummary>> {
-    client(&state).await?.search(&folder, &query, 200).await.map_err(err)
+async fn search_messages(state: State<'_, AppState>, account: Option<String>, folder: String, query: String) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    client_for(&state, account.as_deref()).await?.search(&folder, &query, 200).await.map_err(err)
 }
 
 #[tauri::command]
-async fn related_messages(state: State<'_, AppState>, folder: String, message_ids: Vec<String>) -> CmdResult<Vec<mail_core::MessageSummary>> {
-    client(&state).await?.related(&folder, &message_ids).await.map_err(err)
+async fn related_messages(state: State<'_, AppState>, account: Option<String>, folder: String, message_ids: Vec<String>) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    client_for(&state, account.as_deref()).await?.related(&folder, &message_ids).await.map_err(err)
 }
 
 #[derive(Serialize)]
@@ -344,9 +436,9 @@ const MAX_INLINE_ATTACHMENT: usize = 30 * 1024 * 1024;
 
 /// Attachment bytes for previews and for forwarding / editing drafts.
 #[tauri::command]
-async fn attachment_data(state: State<'_, AppState>, folder: String, uid: u32, index: usize) -> CmdResult<AttachmentPayload> {
+async fn attachment_data(state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32, index: usize) -> CmdResult<AttachmentPayload> {
     use base64::Engine;
-    let a = client(&state).await?.attachment(&folder, uid, index).await.map_err(err)?;
+    let a = client_for(&state, account.as_deref()).await?.attachment(&folder, uid, index).await.map_err(err)?;
     if a.data.len() > MAX_INLINE_ATTACHMENT {
         return Err(format!("{} is too large to open here; use Save instead", a.filename));
     }
@@ -372,8 +464,8 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 /// Saves attachments to the Downloads folder. `index` None saves all of them.
 #[tauri::command]
-async fn save_attachments(app: AppHandle, state: State<'_, AppState>, folder: String, uid: u32, index: Option<usize>) -> CmdResult<Vec<String>> {
-    let c = client(&state).await?;
+async fn save_attachments(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32, index: Option<usize>) -> CmdResult<Vec<String>> {
+    let c = client_for(&state, account.as_deref()).await?;
     let list = match index {
         Some(i) => vec![c.attachment(&folder, uid, i).await.map_err(err)?],
         None => c.attachments(&folder, uid).await.map_err(err)?,
@@ -409,8 +501,8 @@ const RISKY_EXT: &[&str] = &[
 
 /// Opens an attachment with its default app (from a private temp folder).
 #[tauri::command]
-async fn open_attachment(app: AppHandle, state: State<'_, AppState>, folder: String, uid: u32, index: usize) -> CmdResult<()> {
-    let a = client(&state).await?.attachment(&folder, uid, index).await.map_err(err)?;
+async fn open_attachment(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32, index: usize) -> CmdResult<()> {
+    let a = client_for(&state, account.as_deref()).await?.attachment(&folder, uid, index).await.map_err(err)?;
     let ext = a.filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if !a.filename.contains('.') || RISKY_EXT.contains(&ext.as_str()) {
         return Err(format!("For your safety, {} can't be opened from here. Save it and scan it first.", a.filename));
@@ -423,26 +515,26 @@ async fn open_attachment(app: AppHandle, state: State<'_, AppState>, folder: Str
 }
 
 #[tauri::command]
-async fn recent_headers(state: State<'_, AppState>, folder: String, count: u32) -> CmdResult<Vec<mail_core::MessageSummary>> {
-    client(&state).await?.recent(&folder, count.min(1000) as usize).await.map_err(err)
+async fn recent_headers(state: State<'_, AppState>, account: Option<String>, folder: String, count: u32) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    client_for(&state, account.as_deref()).await?.recent(&folder, count.min(1000) as usize).await.map_err(err)
 }
 
 #[tauri::command]
-async fn delete_messages(state: State<'_, AppState>, folder: String, uids: Vec<u32>) -> CmdResult<()> {
-    client(&state).await?.delete_many(&folder, &uids).await.map_err(err)
+async fn delete_messages(state: State<'_, AppState>, account: Option<String>, folder: String, uids: Vec<u32>) -> CmdResult<()> {
+    client_for(&state, account.as_deref()).await?.delete_many(&folder, &uids).await.map_err(err)
 }
 
 #[tauri::command]
-async fn move_messages(state: State<'_, AppState>, folder: String, uids: Vec<u32>, dest: String) -> CmdResult<()> {
-    client(&state).await?.move_many(&folder, &uids, &dest).await.map_err(err)
+async fn move_messages(state: State<'_, AppState>, account: Option<String>, folder: String, uids: Vec<u32>, dest: String) -> CmdResult<()> {
+    client_for(&state, account.as_deref()).await?.move_many(&folder, &uids, &dest).await.map_err(err)
 }
 
 #[tauri::command]
-async fn empty_trash(state: State<'_, AppState>) -> CmdResult<u32> {
-    client(&state).await?.empty_trash().await.map_err(err)
+async fn empty_trash(state: State<'_, AppState>, account: Option<String>) -> CmdResult<u32> {
+    client_for(&state, account.as_deref()).await?.empty_trash().await.map_err(err)
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 struct SendResult {
     id: String,
     /// Set when sending failed; the message was not sent.
@@ -473,11 +565,11 @@ async fn deliver(c: Arc<ImapClient>, id: String, message: OutgoingMessage) -> Se
 #[tauri::command]
 async fn queue_send(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: State<'_, AppState>, account: Option<String>,
     message: OutgoingMessage,
     delay_secs: u64,
 ) -> CmdResult<String> {
-    let c = client(&state).await?;
+    let c = client_for(&state, account.as_deref()).await?;
     // Validate now so mistakes show up before the undo timer, not after.
     smtp::build(c.account(), &message).map_err(err)?;
     let id = format!("send-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
@@ -515,16 +607,16 @@ fn cancel_send(state: State<'_, AppState>, id: String) -> bool {
 }
 
 #[tauri::command]
-async fn save_draft(state: State<'_, AppState>, message: OutgoingMessage) -> CmdResult<()> {
-    let c = client(&state).await?;
+async fn save_draft(state: State<'_, AppState>, account: Option<String>, message: OutgoingMessage) -> CmdResult<()> {
+    let c = client_for(&state, account.as_deref()).await?;
     let id = message.draft_id.clone().ok_or("Missing draft id")?;
     let email = smtp::build_draft(c.account(), &message).map_err(err)?;
     c.save_draft(&email.formatted(), &id).await.map_err(err)
 }
 
 #[tauri::command]
-async fn delete_draft(state: State<'_, AppState>, draft_id: String) -> CmdResult<()> {
-    client(&state).await?.delete_draft(&draft_id).await.map_err(err)
+async fn delete_draft(state: State<'_, AppState>, account: Option<String>, draft_id: String) -> CmdResult<()> {
+    client_for(&state, account.as_deref()).await?.delete_draft(&draft_id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -570,6 +662,7 @@ fn test_notification(app: AppHandle) -> CmdResult<()> {
 /// Which message a notification opens when clicked.
 #[derive(Serialize, Clone, Debug)]
 struct OpenTarget {
+    account: String,
     folder: String,
     uid: u32,
 }
@@ -697,12 +790,12 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 
 /// Downloads likely-next messages in the background so opening them is instant.
 #[tauri::command]
-async fn prefetch(app: AppHandle, state: State<'_, AppState>, folder: String, uids: Vec<u32>) -> CmdResult<usize> {
-    let c = client(&state).await?;
+async fn prefetch(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uids: Vec<u32>) -> CmdResult<usize> {
+    let c = client_for(&state, account.as_deref()).await?;
     let n = c.prefetch(&folder, &uids).await.map_err(err)?;
     // Keep what we fetched on disk too, so it can be read offline.
     let bodies: Vec<MessageDetail> = uids.iter().filter_map(|u| c.cached_detail(&folder, *u)).collect();
-    offline::save_bodies(&app, bodies).await;
+    offline::save_bodies(&app, &c.account().email, bodies).await;
     Ok(n)
 }
 
@@ -826,6 +919,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             restore_session,
+            list_accounts,
             offline::cached_folders,
             offline::cached_list,
             offline::clear_offline_cache,

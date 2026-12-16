@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
         email: std::env::var("ICLOUD_EMAIL")?,
         display_name: String::new(),
         password: std::env::var("ICLOUD_APP_PASSWORD")?,
+        ..Default::default()
     };
     let client = ImapClient::new(account);
     client.check_login().await?;

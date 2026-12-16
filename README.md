@@ -1,6 +1,6 @@
 # Halcyon Mail
 
-A fast, lightweight iCloud Mail client for Windows, written in Rust with [Tauri 2](https://tauri.app).
+A fast, lightweight mail client for Windows, made for iCloud Mail (Gmail, Yahoo, Fastmail and other IMAP accounts work too), written in Rust with [Tauri 2](https://tauri.app).
 
 **Download:** get `Halcyon Mail.exe` (portable) or the installer from the [latest release](https://github.com/cielblu3/halcyon-mail/releases/latest).
 The builds are not code-signed yet, so Windows SmartScreen may ask you to confirm ("More info" › "Run anyway").
@@ -82,6 +82,8 @@ cargo run -p mail-core --example smoke
 - Offline: the folder list, the newest messages of each mailbox and the messages you've read (up to 400 per mailbox) are
   kept on this PC, so the app starts instantly and you can read mail without a connection (Settings › Viewing to turn off or clear)
 - Address suggestions while typing To/Cc/Bcc, from iCloud Contacts and people you've emailed (↑/↓ and Enter or Tab to pick)
+- Several accounts: iCloud, Gmail, Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its
+  own sidebar section, plus All Inboxes with everyone's mail together. Replies go out from the account the mail came to
 - Search (Ctrl+F): instant results from loaded mail, then a full search of the mailbox on iCloud (sender, recipients, subject, body)
 - Sort: newest/oldest, sender, subject, unread first, flagged first (the lines button next to Search)
 - Conversations: replies are grouped into one row, and the reading pane shows the whole conversation, including your replies from Sent (turn off in the sort menu)
@@ -108,7 +110,7 @@ cargo run -p mail-core --example smoke
 
 ## Next ideas
 
-More accounts (Gmail, Outlook) with a unified inbox, and auto-update.
+Outlook.com sign-in (Microsoft accounts no longer accept app passwords), and auto-update.
 
 ## Screenshots
 

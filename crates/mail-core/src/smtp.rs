@@ -3,7 +3,7 @@ use lettre::message::{Mailbox, MultiPart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::account::{Account, SMTP_HOST, SMTP_PORT};
+use crate::account::Account;
 use crate::model::OutgoingMessage;
 
 fn parse_list(list: &[String]) -> Result<Vec<Mailbox>> {
@@ -94,13 +94,18 @@ fn wrap_html(fragment: &str) -> String {
     )
 }
 
-/// Sends through smtp.mail.me.com:587 with STARTTLS.
+/// Sends through the account's SMTP server: STARTTLS on 587, implicit TLS on 465.
 pub async fn send(account: &Account, msg: &OutgoingMessage) -> Result<Vec<u8>> {
     let email = build(account, msg)?;
     let raw = email.formatted();
-    let transport = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(SMTP_HOST)?
-        .port(SMTP_PORT)
-        .credentials(Credentials::new(account.email.clone(), account.password.clone()))
+    let builder = if account.smtp_port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)?
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host)?
+    };
+    let transport = builder
+        .port(account.smtp_port)
+        .credentials(Credentials::new(account.login_name().to_string(), account.password.clone()))
         .build();
     transport.send(email).await.context("SMTP send failed")?;
     Ok(raw)
@@ -112,7 +117,7 @@ mod tests {
 
     #[test]
     fn builds_reply_with_threading_headers() {
-        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
         let msg = OutgoingMessage {
             to: vec!["a@example.com, B <b@example.com>".into()],
             cc: vec![],
@@ -134,7 +139,7 @@ mod tests {
 
     #[test]
     fn can_send_from_alias() {
-        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
         let msg = OutgoingMessage {
             to: vec!["a@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(),
             in_reply_to: None, references: vec![], from_name: Some("Shop".into()), from_email: Some("alias@icloud.com".into()),
@@ -146,7 +151,7 @@ mod tests {
 
     #[test]
     fn html_mail_has_plain_text_alternative() {
-        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
         let msg = OutgoingMessage {
             to: vec!["a@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "Hello".into(),
             in_reply_to: None, references: vec![], from_name: None, from_email: None,
@@ -159,7 +164,7 @@ mod tests {
 
     #[test]
     fn draft_without_recipients_builds_with_stable_id() {
-        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
         let msg = OutgoingMessage {
             to: vec![], cc: vec![], bcc: vec![], subject: "".into(), body: "idea".into(),
             in_reply_to: None, references: vec![], from_name: None, from_email: None,
@@ -172,14 +177,14 @@ mod tests {
 
     #[test]
     fn rejects_empty_recipients() {
-        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
         let msg = OutgoingMessage { to: vec!["  ".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(), in_reply_to: None, references: vec![], from_name: None, from_email: None, html: None, draft_id: None, attachments: vec![] };
         assert!(build(&acct, &msg).is_err());
     }
 
     #[test]
     fn attachments_are_included() {
-        let acc = Account { email: "me@icloud.com".into(), display_name: "Me".into(), password: String::new() };
+        let acc = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
         let msg = OutgoingMessage {
             to: vec!["a@example.com".into()],
             subject: "Files".into(),
