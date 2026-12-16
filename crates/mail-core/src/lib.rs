@@ -5,6 +5,7 @@ pub mod account;
 pub mod carddav;
 pub mod imap;
 pub mod model;
+pub mod oauth;
 pub mod secrets;
 pub mod smtp;
 pub mod watch;

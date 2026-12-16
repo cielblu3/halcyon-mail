@@ -69,10 +69,10 @@ fn tls() -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-struct Response {
-    status: u16,
-    location: Option<String>,
-    body: String,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) location: Option<String>,
+    pub(crate) body: String,
 }
 
 /// Decodes a `Transfer-Encoding: chunked` body.
@@ -95,6 +95,12 @@ pub fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn request(method: &str, url: &str, depth: &str, body: &str, auth: &str) -> Result<Response> {
+    let headers = format!("Authorization: Basic {auth}\r\nDepth: {depth}\r\nContent-Type: application/xml; charset=utf-8\r\n");
+    http(method, url, &headers, body).await
+}
+
+/// One HTTPS request. `headers` are extra "Name: value\r\n" lines.
+pub(crate) async fn http(method: &str, url: &str, headers: &str, body: &str) -> Result<Response> {
     let u = parse_url(url)?;
     let tcp = tokio::time::timeout(std::time::Duration::from_secs(20), TcpStream::connect((u.host.as_str(), u.port)))
         .await
@@ -102,8 +108,7 @@ async fn request(method: &str, url: &str, depth: &str, body: &str, auth: &str) -
     let name = ServerName::try_from(u.host.clone())?;
     let mut s = tls().connect(name, tcp).await?;
     let head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {auth}\r\nUser-Agent: HalcyonMail\r\nDepth: {depth}\r\n\
-         Content-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: HalcyonMail\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         u.path,
         u.host,
         body.len()

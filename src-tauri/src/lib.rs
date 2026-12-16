@@ -305,17 +305,135 @@ async fn sign_in(
         account.save_sent = true;
     }
     account.login = login.filter(|l| !l.trim().is_empty());
+    add_account(&app, &state, account).await
+}
+
+/// Checks the sign-in, stores the secret and adds the account to the list.
+async fn add_account(app: &AppHandle, state: &State<'_, AppState>, account: Account) -> CmdResult<SavedAccount> {
+    let (email, display_name) = (account.email.clone(), account.display_name.clone());
     let client = ImapClient::new(account.clone());
     client.check_login().await.map_err(err)?;
-    secrets::save_password(&email, &password).map_err(err)?;
-    let mut list = load_accounts(&app);
+    secrets::save_password(&email, &account.password).map_err(err)?;
+    let mut list = load_accounts(app);
     list.retain(|a| !a.email.eq_ignore_ascii_case(&email));
     list.push(Account { password: String::new(), ..account.clone() });
-    save_accounts(&app, &list)?;
+    save_accounts(app, &list)?;
     state.clients.write().await.push(Arc::new(client));
-    start_watcher(&app, account);
+    start_watcher(app, account);
     let _ = app.emit("accounts-changed", ());
     Ok(SavedAccount { email, display_name })
+}
+
+static MS_CANCEL: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Reads one browser request from the loopback listener; returns its query string.
+async fn read_redirect(mut sock: tokio::net::TcpStream) -> Option<(tokio::net::TcpStream, String)> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16384 {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut chunk)).await.ok()?.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf).to_string();
+    let target = head.lines().next()?.split_whitespace().nth(1)?.to_string();
+    let query = target.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    Some((sock, query))
+}
+
+async fn reply_page(mut sock: tokio::net::TcpStream, ok: bool, text: &str) {
+    use tokio::io::AsyncWriteExt;
+    let title = if ok { "You're signed in" } else { "Sign-in didn't finish" };
+    let body = format!(
+        "<!doctype html><meta charset=utf-8><title>Halcyon Mail</title><body style=\"font:16px 'Segoe UI',sans-serif;\
+         display:grid;place-items:center;height:90vh;color:#1d1d1f\"><div style=\"text-align:center\"><h2>{title}</h2><p>{}</p></div>",
+        text.replace('<', "&lt;")
+    );
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.shutdown().await;
+}
+
+/// Adds an Outlook.com / Hotmail / Live account: opens the Microsoft sign-in page in the
+/// browser and waits (up to 5 minutes) for it to come back to http://localhost:<port>.
+#[tauri::command]
+async fn microsoft_sign_in(app: AppHandle, state: State<'_, AppState>, email: String, display_name: String, client_id: String) -> CmdResult<SavedAccount> {
+    use mail_core::oauth;
+    let email = email.trim().to_string();
+    let client_id = client_id.trim().to_string();
+    if client_id.is_empty() {
+        return Err("Enter the Microsoft app (client) ID".into());
+    }
+    if state.clients.read().await.iter().any(|c| c.account().email.eq_ignore_ascii_case(&email)) {
+        return Err(format!("{email} is already added"));
+    }
+    let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
+    let port = v4.local_addr().map_err(err)?.port();
+    let v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
+    let redirect = format!("http://localhost:{port}");
+    let verifier = oauth::random_token(48);
+    let csrf = oauth::random_token(16);
+    let url = oauth::authorize_url(&client_id, &redirect, &oauth::challenge(&verifier), &csrf, &email);
+    app.opener().open_url(url, None::<&str>).map_err(err)?;
+
+    let wait = async {
+        loop {
+            let accepted = match &v6 {
+                Some(v6) => tokio::select! { a = v4.accept() => a, a = v6.accept() => a },
+                None => v4.accept().await,
+            };
+            let Ok((sock, _)) = accepted else { continue };
+            let Some((sock, query)) = read_redirect(sock).await else { continue };
+            if let Some(code) = oauth::query_param(&query, "code") {
+                if oauth::query_param(&query, "state").as_deref() != Some(csrf.as_str()) {
+                    reply_page(sock, false, "This sign-in link is out of date. Please try again from Halcyon Mail.").await;
+                    continue;
+                }
+                return Ok((sock, code));
+            }
+            if let Some(e) = oauth::query_param(&query, "error") {
+                let desc = oauth::query_param(&query, "error_description").unwrap_or_default();
+                let msg = if e == "access_denied" { "Sign-in was cancelled.".to_string() } else { format!("Microsoft said: {e}. {desc}") };
+                reply_page(sock, false, &msg).await;
+                return Err(msg);
+            }
+            reply_page(sock, false, "Waiting for Microsoft sign-in…").await;
+        }
+    };
+    let (sock, code) = tokio::select! {
+        r = wait => r?,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => return Err("Microsoft sign-in timed out. Please try again.".into()),
+        _ = MS_CANCEL.notified() => return Err("Sign-in was cancelled.".into()),
+    };
+    let tokens = match oauth::exchange_code(&client_id, &code, &verifier, &redirect).await {
+        Ok(t) => t,
+        Err(e) => {
+            reply_page(sock, false, &e.to_string()).await;
+            return Err(err(e));
+        }
+    };
+    reply_page(sock, true, "You can close this tab and go back to Halcyon Mail.").await;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    let refresh = tokens.refresh.clone().ok_or("Microsoft sent no refresh token")?;
+    oauth::remember(&email, &tokens);
+    let display_name = if display_name.trim().is_empty() { email.split('@').next().unwrap_or_default().to_string() } else { display_name.trim().to_string() };
+    let mut account = Account::with_preset(&email, &display_name, &refresh, "outlook");
+    account.oauth_client = Some(client_id);
+    add_account(&app, &state, account).await.inspect_err(|_| oauth::forget(&email))
+}
+
+#[tauri::command]
+fn cancel_microsoft_sign_in() {
+    MS_CANCEL.notify_waiters();
 }
 
 /// Removes an account (the primary one when none is given). Its password and saved mail go too.
@@ -919,6 +1037,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             restore_session,
+            microsoft_sign_in,
+            cancel_microsoft_sign_in,
             list_accounts,
             offline::cached_folders,
             offline::cached_list,

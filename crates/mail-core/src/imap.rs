@@ -211,6 +211,16 @@ pub(crate) async fn connect(account: &Account) -> Result<Session> {
         .read_response()
         .await?
         .ok_or_else(|| anyhow!("The mail server closed the connection before greeting"))?;
+    if account.uses_oauth() {
+        let token = crate::oauth::access_token(account).await?;
+        return match client.authenticate("XOAUTH2", crate::oauth::XOAuth2(crate::oauth::xoauth2(account.login_name(), &token))).await {
+            Ok(s) => Ok(s),
+            Err((e, _)) => {
+                crate::oauth::forget(&account.email);
+                Err(anyhow!("Outlook.com refused the sign-in ({e}). Check that IMAP is turned on in Outlook.com settings (Mail › Forwarding and IMAP)."))
+            }
+        };
+    }
     client
         .login(account.login_name(), &account.password)
         .await

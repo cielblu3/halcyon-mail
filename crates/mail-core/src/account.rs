@@ -26,6 +26,9 @@ pub struct Account {
     pub smtp_port: u16,
     /// Whether the app must save a copy of sent mail itself (iCloud doesn't; Gmail does it on its own).
     pub save_sent: bool,
+    /// Microsoft app (client) ID for accounts that sign in with Microsoft instead of a password.
+    /// For those, `password` holds the refresh token.
+    pub oauth_client: Option<String>,
 }
 
 impl Default for Account {
@@ -41,6 +44,7 @@ impl Default for Account {
             smtp_host: SMTP_HOST.into(),
             smtp_port: SMTP_PORT,
             save_sent: true,
+            oauth_client: None,
         }
     }
 }
@@ -60,6 +64,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { provider: "icloud", name: "iCloud", imap: (IMAP_HOST, IMAP_PORT), smtp: (SMTP_HOST, SMTP_PORT), save_sent: true, help: "https://account.apple.com" },
     Preset { provider: "gmail", name: "Gmail", imap: ("imap.gmail.com", 993), smtp: ("smtp.gmail.com", 587), save_sent: false, help: "https://myaccount.google.com/apppasswords" },
     Preset { provider: "yahoo", name: "Yahoo Mail", imap: ("imap.mail.yahoo.com", 993), smtp: ("smtp.mail.yahoo.com", 587), save_sent: true, help: "https://login.yahoo.com/account/security" },
+    Preset { provider: "outlook", name: "Outlook.com", imap: ("outlook.office365.com", 993), smtp: ("smtp-mail.outlook.com", 587), save_sent: false, help: "https://account.microsoft.com" },
     Preset { provider: "fastmail", name: "Fastmail", imap: ("imap.fastmail.com", 993), smtp: ("smtp.fastmail.com", 587), save_sent: true, help: "https://app.fastmail.com/settings/security/apps" },
 ];
 
@@ -71,6 +76,8 @@ pub fn guess_provider(email: &str) -> &'static str {
         "gmail.com" | "googlemail.com" => "gmail",
         "yahoo.com" | "ymail.com" | "rocketmail.com" => "yahoo",
         "fastmail.com" | "fastmail.fm" => "fastmail",
+        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com" => "outlook",
+        d if d.starts_with("hotmail.") || d.starts_with("outlook.") || d.starts_with("live.") => "outlook",
         d if d.starts_with("yahoo.") => "yahoo",
         _ => "icloud", // custom domains on iCloud+ are the common case for this app
     }
@@ -91,7 +98,13 @@ impl Account {
             smtp_host: p.smtp.0.into(),
             smtp_port: p.smtp.1,
             save_sent: p.save_sent,
+            oauth_client: None,
         }
+    }
+
+    /// Whether this account signs in with Microsoft (OAuth) rather than a password.
+    pub fn uses_oauth(&self) -> bool {
+        self.provider == "outlook"
     }
 
     /// The user name to sign in with.
@@ -128,5 +141,8 @@ mod tests {
         assert_eq!((g.imap_host.as_str(), g.save_sent, g.login_name()), ("imap.gmail.com", false, "x@gmail.com"));
         assert_eq!(guess_provider("me@custom.example"), "icloud");
         assert_eq!(guess_provider("y@yahoo.co.uk"), "yahoo");
+        assert_eq!(guess_provider("z@hotmail.co.uk"), "outlook");
+        let o = Account::with_preset("z@outlook.com", "Z", "rt", "outlook");
+        assert!(o.uses_oauth() && !o.save_sent && o.smtp_host == "smtp-mail.outlook.com");
     }
 }

@@ -216,7 +216,7 @@
           <h3>Accounts</h3>
           <div class="group">
             <div id="accounts-list"></div>
-            <div class="setting"><span>Add iCloud, Gmail, Yahoo, Fastmail or any IMAP account</span>
+            <div class="setting"><span>Add iCloud, Gmail, Outlook.com, Yahoo, Fastmail or any IMAP account</span>
               <button id="btn-add-account" class="btn secondary small-btn" type="button">Add Account…</button></div>
           </div>
           <div id="add-account" class="group hidden">
@@ -224,14 +224,15 @@
               <label class="setting"><span>Provider</span><select id="na-provider"></select></label>
               <label class="setting"><span>Email address</span><input id="na-email" type="email" required placeholder="name@example.com" /></label>
               <label class="setting"><span>Your name</span><input id="na-name" type="text" placeholder="Shown to people you email" /></label>
-              <label class="setting"><span>App password</span><input id="na-pass" type="password" required /></label>
+              <label class="setting" id="na-pass-row"><span>App password</span><input id="na-pass" type="password" required /></label>
+              <label class="setting hidden" id="na-client-row"><span>Microsoft app ID</span><input id="na-client" type="text" placeholder="00000000-0000-0000-0000-000000000000" spellcheck="false" /></label>
               <div id="na-servers" class="hidden">
                 <label class="setting"><span>IMAP server</span><span class="pair"><input id="na-imap" type="text" placeholder="imap.example.com" /><input id="na-imap-port" type="number" value="993" /></span></label>
                 <label class="setting"><span>SMTP server</span><span class="pair"><input id="na-smtp" type="text" placeholder="smtp.example.com" /><input id="na-smtp-port" type="number" value="587" /></span></label>
               </div>
-              <label class="setting"><span>User name (if not the address)</span><input id="na-login" type="text" placeholder="Optional" /></label>
+              <label class="setting" id="na-login-row"><span>User name (if not the address)</span><input id="na-login" type="text" placeholder="Optional" /></label>
               <div class="setting column"><span id="na-help" class="muted small"></span><span id="na-error" class="error-text"></span></div>
-              <div class="setting"><span></span><button id="na-submit" type="submit" class="btn primary small-btn">Add Account</button></div>
+              <div class="setting"><span></span><span class="pair"><button id="na-cancel" type="button" class="btn secondary small-btn hidden">Cancel</button><button id="na-submit" type="submit" class="btn primary small-btn">Add Account</button></span></div>
             </form>
           </div>
           <p class="hint">With more than one account, the sidebar shows each one, plus All Inboxes with every account's new mail together.</p>

@@ -2939,6 +2939,7 @@ const PROVIDERS = [
   ["icloud", "iCloud", "https://account.apple.com", "Apple ID › Sign-In and Security › App-Specific Passwords"],
   ["gmail", "Gmail", "https://myaccount.google.com/apppasswords", "Google Account › Security › App passwords (needs 2-Step Verification)"],
   ["yahoo", "Yahoo Mail", "https://login.yahoo.com/account/security", "Yahoo Account Security › Generate app password"],
+  ["outlook", "Outlook.com / Hotmail", "", ""],
   ["fastmail", "Fastmail", "https://app.fastmail.com/settings/security/apps", "Settings › Privacy & Security › App passwords"],
   ["imap", "Other (IMAP)", "", "Use the password or app password your provider gives mail apps"],
 ];
@@ -2961,10 +2962,30 @@ function renderAccountsSettings() {
   });
 }
 
+// Microsoft app (client) ID for Outlook.com sign-in. Public clients have no secret, so a
+// built-in ID can ship with the app; until then the person enters their own.
+const DEFAULT_MS_CLIENT_ID = "";
+const MS_CLIENT_KEY = "halcyon.msClientId";
+
 function providerHelp() {
   const p = PROVIDERS.find((x) => x[0] === $("na-provider").value) || PROVIDERS[0];
+  const ms = p[0] === "outlook";
   $("na-servers").classList.toggle("hidden", p[0] !== "imap");
+  $("na-pass-row").classList.toggle("hidden", ms);
+  $("na-login-row").classList.toggle("hidden", ms);
+  $("na-pass").required = !ms;
+  $("na-client-row").classList.toggle("hidden", !ms || (!!DEFAULT_MS_CLIENT_ID && !localStorage.getItem(MS_CLIENT_KEY)));
+  if (ms && !$("na-client").value) $("na-client").value = localStorage.getItem(MS_CLIENT_KEY) || DEFAULT_MS_CLIENT_ID;
+  $("na-submit").textContent = ms ? "Sign In with Microsoft" : "Add Account";
   const help = $("na-help");
+  if (ms) {
+    help.replaceChildren(el("span", null, "No app password needed: Microsoft's sign-in page opens in your browser. IMAP must be on in Outlook.com › Settings › Mail › Forwarding and IMAP. "));
+    const a = el("button", "link-btn", "Open Outlook settings");
+    a.type = "button";
+    a.addEventListener("click", () => openExternal("https://outlook.live.com/mail/0/options/mail/forwarding"));
+    help.append(a);
+    return;
+  }
   help.replaceChildren(el("span", null, `App password: ${p[3]}. `));
   if (p[2]) {
     const a = el("button", "link-btn", "Open the page");
@@ -2979,11 +3000,12 @@ $("na-provider").addEventListener("change", providerHelp);
 $("na-email").addEventListener("change", () => {
   const d = ($("na-email").value.split("@")[1] || "").toLowerCase();
   const guess = /^(gmail|googlemail)\.com$/.test(d) ? "gmail" : /^(yahoo\.|ymail\.com|rocketmail\.com)/.test(d) ? "yahoo"
-    : /^fastmail\./.test(d) ? "fastmail" : /^(icloud|me|mac)\.com$/.test(d) ? "icloud" : null;
+    : /^fastmail\./.test(d) ? "fastmail" : /^(icloud|me|mac)\.com$/.test(d) ? "icloud"
+    : /^(outlook|hotmail|live|msn|passport)\./.test(d) ? "outlook" : null;
   if (guess) { $("na-provider").value = guess; providerHelp(); }
-  if (/^(outlook|hotmail|live|msn)\./.test(d)) $("na-error").textContent = "Outlook.com accounts need Microsoft sign-in, which is coming in the next update.";
-  else $("na-error").textContent = "";
+  $("na-error").textContent = "";
 });
+$("na-cancel").addEventListener("click", () => rawInvoke("cancel_microsoft_sign_in").catch(() => {}));
 $("btn-add-account").addEventListener("click", () => {
   $("add-account").classList.toggle("hidden");
   providerHelp();
@@ -2995,8 +3017,15 @@ $("na-form").addEventListener("submit", async (ev) => {
   btn.disabled = true; btn.textContent = "Signing in…";
   $("na-error").textContent = "";
   const provider = $("na-provider").value;
+  const ms = provider === "outlook";
+  if (ms) { btn.textContent = "Waiting for Microsoft…"; $("na-cancel").classList.remove("hidden"); }
   try {
-    const saved = await rawInvoke("sign_in", {
+    const saved = ms ? await rawInvoke("microsoft_sign_in", {
+      email: $("na-email").value,
+      displayName: $("na-name").value || settings.fromName || "",
+      clientId: $("na-client").value.trim(),
+    }).then((r) => { if ($("na-client").value.trim() !== DEFAULT_MS_CLIENT_ID) localStorage.setItem(MS_CLIENT_KEY, $("na-client").value.trim()); return r; })
+    : await rawInvoke("sign_in", {
       email: $("na-email").value,
       displayName: $("na-name").value || settings.fromName || "",
       password: $("na-pass").value,
@@ -3018,6 +3047,8 @@ $("na-form").addEventListener("submit", async (ev) => {
   } catch (e) {
     $("na-error").textContent = String(e);
   } finally {
-    btn.disabled = false; btn.textContent = "Add Account";
+    btn.disabled = false;
+    $("na-cancel").classList.add("hidden");
+    providerHelp();
   }
 });

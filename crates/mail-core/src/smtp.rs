@@ -103,10 +103,16 @@ pub async fn send(account: &Account, msg: &OutgoingMessage) -> Result<Vec<u8>> {
     } else {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host)?
     };
-    let transport = builder
-        .port(account.smtp_port)
-        .credentials(Credentials::new(account.login_name().to_string(), account.password.clone()))
-        .build();
+    let builder = builder.port(account.smtp_port);
+    let transport = if account.uses_oauth() {
+        let token = crate::oauth::access_token(account).await?;
+        builder
+            .credentials(Credentials::new(account.login_name().to_string(), token))
+            .authentication(vec![lettre::transport::smtp::authentication::Mechanism::Xoauth2])
+            .build()
+    } else {
+        builder.credentials(Credentials::new(account.login_name().to_string(), account.password.clone())).build()
+    };
     transport.send(email).await.context("SMTP send failed")?;
     Ok(raw)
 }
