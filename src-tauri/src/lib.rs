@@ -945,6 +945,25 @@ async fn empty_trash(state: State<'_, AppState>, account: Option<String>) -> Cmd
     client_for(&state, account.as_deref()).await?.empty_trash().await.map_err(err)
 }
 
+#[tauri::command]
+async fn create_folder(state: State<'_, AppState>, account: Option<String>, name: String) -> CmdResult<Vec<Folder>> {
+    let c = client_for(&state, account.as_deref()).await?;
+    c.create_folder(&name).await.map_err(err)?;
+    c.folders().await.map_err(err)
+}
+
+#[tauri::command]
+async fn rename_folder(state: State<'_, AppState>, account: Option<String>, from: String, to: String) -> CmdResult<Vec<Folder>> {
+    let c = client_for(&state, account.as_deref()).await?;
+    c.rename_folder(&from, &to).await.map_err(err)?;
+    c.folders().await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_folder(state: State<'_, AppState>, account: Option<String>, name: String) -> CmdResult<u32> {
+    client_for(&state, account.as_deref()).await?.delete_folder(&name).await.map_err(err)
+}
+
 #[derive(Serialize, Clone, Default)]
 struct SendResult {
     id: String,
@@ -1380,6 +1399,9 @@ pub fn run() {
             delete_messages,
             move_messages,
             empty_trash,
+            create_folder,
+            rename_folder,
+            delete_folder,
             queue_send,
             cancel_send,
             save_draft,

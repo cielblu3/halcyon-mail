@@ -86,7 +86,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 }
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; height: calc(var(--head-h) - 14px); padding: 0 6px; margin-bottom: 6px; }
 .brand { font-size: 20px; font-weight: 700; }
-.section-label { font-size: 12px; font-weight: 600; color: var(--muted); padding: 8px 10px 4px; }
+.section-label { font-size: 12px; font-weight: 600; color: var(--muted); padding: 8px 6px 4px 10px; display: flex; align-items: center; }
 .folders { flex: 1; overflow-y: auto; }
 .folder {
   display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px;
@@ -97,6 +97,10 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .folder .badge { font-size: 12px; color: var(--muted); }
 .folder:hover { background: var(--row-hover); }
 .folder.active { background: var(--accent-soft); font-weight: 600; }
+.folder.noselect { cursor: default; color: var(--muted); }
+.folder-add { margin-left: auto; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.folder-add:hover { background: var(--row-hover); color: var(--text); }
+.folder-add svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; }
 .sidebar-foot { border-top: 1px solid var(--border); padding: 10px 6px 0; }
 .account { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 
@@ -539,13 +543,6 @@ small.block { display: block; font-size: 12px; margin-top: 2px; line-height: 1.4
 }
 
 /* ---------- 1.0: row actions, swipe, quick replies, about, welcome ---------- */
-.row-actions { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: none; gap: 2px; padding: 2px; border-radius: 8px; background: var(--bg); box-shadow: 0 1px 4px rgba(0,0,0,.12); }
-.row:hover .row-actions { display: flex; }
-.list.multi-drag .row-actions, body.dragging .row-actions, .row.swiping .row-actions { display: none !important; }
-.row-act { width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; padding: 0; }
-.row-act svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.row-act:hover { background: var(--row-hover); color: var(--text); }
-.row-act.danger:hover { color: var(--danger); }
 .row.swiping { transition: none; z-index: 1; background: var(--bg); }
 .row.swipe-right { box-shadow: inset 4px 0 0 #34c759; }
 .row.swipe-left { box-shadow: inset -4px 0 0 var(--danger); }

@@ -11,7 +11,7 @@ const SHIFT = 2 ** 32;
 const ACCOUNT_CMDS = new Set(["list_folders", "list_messages", "get_message", "set_seen", "delete_message", "set_flags",
   "search_messages", "related_messages", "attachment_data", "save_attachments", "open_attachment", "recent_headers",
   "delete_messages", "move_messages", "empty_trash", "queue_send", "save_draft", "delete_draft", "prefetch", "run_rules",
-  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "clear_offline_cache",
+  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "create_folder", "rename_folder", "delete_folder", "clear_offline_cache",
   "contacts", "refresh_contacts", "sign_out", "save_eml"]);
 
 const acctIndex = (email) => state.accounts.findIndex((a) => a.email.toLowerCase() === (email || "").toLowerCase());
@@ -345,6 +345,16 @@ function renderFolders() {
       head.querySelector(".acct-dot").style.background = accountColor(a.email);
       head.title = `${a.provider_name || ""} account`;
       head.addEventListener("click", () => switchAccount(a.email, "INBOX"));
+      if (a.email === state.acct) {
+        const add = el("button", "folder-add");
+        add.type = "button";
+        add.title = "New Folder";
+        add.setAttribute("aria-label", "New Folder");
+        add.tabIndex = -1;
+        add.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
+        add.addEventListener("click", (ev) => { ev.stopPropagation(); newFolder(); });
+        head.append(add);
+      }
       nav.append(head);
     }
     if (a.email !== state.acct) {
@@ -364,20 +374,33 @@ function renderFolders() {
 }
 
 function renderAccountFolders(nav) {
-  const list = state.folders.length ? state.folders : [{ name: "INBOX", role: "inbox", selectable: true }];
+  const raw = state.folders.length ? state.folders : [{ name: "INBOX", role: "inbox", selectable: true }];
+  // Built-in mailboxes keep their order; your own folders follow as a tree.
+  const own = raw.filter((f) => f.role === "other")
+    .sort((a, b) => {
+      const pa = folderParts(a), pb = folderParts(b);
+      for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+        const c = pa[i].localeCompare(pb[i], undefined, { sensitivity: "base", numeric: true });
+        if (c) return c;
+      }
+      return pa.length - pb.length;
+    });
+  const list = [...raw.filter((f) => f.role !== "other"), ...own];
   for (const f of list) {
-    if (!f.selectable) continue;
-    const item = el("div", "folder" + (f.name === state.folder && !state.view ? " active" : ""));
+    if (!f.selectable && f.role !== "other") continue;
+    const item = el("div", "folder" + (f.name === state.folder && !state.view ? " active" : "") + (f.selectable ? "" : " noselect"));
     item.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[f.role] || ICONS.other}</svg>`;
-    item.append(el("span", "name", niceName(f.name)));
+    item.append(el("span", "name", folderLabel(f)));
+    if (f.role === "other") item.style.paddingLeft = `${10 + 16 * (folderParts(f).length - 1)}px`;
     const p = state.pages.get(f.name);
     const unread = p ? p.messages.filter((m) => !m.seen).length : 0;
     if (unread && f.role === "inbox") item.append(el("span", "badge", String(unread)));
-    item.dataset.folder = f.name;
-    item.addEventListener("click", () => selectFolder(f.name));
-    if (f.role === "trash") item.addEventListener("contextmenu", (ev) => {
+    if (f.selectable) item.dataset.folder = f.name;
+    item.addEventListener("click", () => { if (f.selectable) selectFolder(f.name); });
+    item.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
-      showMenu([{ label: "Empty Trash", danger: true, action: () => emptyTrash(f.name) }], ev.clientX, ev.clientY);
+      ev.stopPropagation();
+      showMenu(folderMenu(f), ev.clientX, ev.clientY);
     });
     nav.append(item);
     if (f.role === "inbox") {
@@ -386,6 +409,108 @@ function renderAccountFolders(nav) {
     }
   }
 }
+
+// ---------- your own folders: create, rename, delete ----------
+
+function folderDelim() { return state.folders.find((f) => f.delimiter)?.delimiter || "/"; }
+
+/** "INBOX." on servers that keep every folder inside the Inbox. */
+function folderPrefix() {
+  const d = folderDelim();
+  const sys = state.folders.find((f) => ["sent", "trash", "drafts"].includes(f.role));
+  return sys && sys.name.toUpperCase().startsWith("INBOX" + d) ? sys.name.slice(0, 5 + d.length) : "";
+}
+
+/** A folder's path as the person sees it, without "[Gmail]/" or "INBOX." in front. */
+function folderParts(f) {
+  const d = f.delimiter;
+  if (!d) return [f.name];
+  let parts = f.name.split(d);
+  if (parts.length > 1 && (/^\[(Gmail|Google Mail)\]$/.test(parts[0]) || (parts[0].toUpperCase() === "INBOX" && folderPrefix()))) parts = parts.slice(1);
+  return parts;
+}
+
+/** The list heading: a folder's own name, without its parents. */
+function titleOf(name) { const f = state.folders.find((x) => x.name === name); return f ? folderLabel(f) : niceName(name); }
+
+function folderLabel(f) { return f.role === "other" ? folderParts(f).at(-1) : niceName(f.name); }
+
+/** The folder and everything inside it. */
+function isInFolder(name, f) { return name === f.name || (!!f.delimiter && name.startsWith(f.name + f.delimiter)); }
+
+function folderMenu(f) {
+  const items = [{ label: "New Folder…", action: () => newFolder() }];
+  if (f?.role === "other") {
+    items.push({ label: "New Folder Inside…", action: () => newFolder(f) }, { sep: true },
+      { label: "Rename…", action: () => renameFolder(f) },
+      { label: "Delete Folder…", danger: true, action: () => deleteFolder(f) });
+  }
+  if (f?.role === "trash") items.push({ sep: true }, { label: "Empty Trash", danger: true, action: () => emptyTrash(f.name) });
+  return items;
+}
+
+async function reloadFolders() {
+  state.folders = await invoke("list_folders");
+  renderFolders();
+}
+
+async function newFolder(parent) {
+  const name = await askText(parent ? `New folder inside “${folderLabel(parent)}”` : "New Folder", "", "Create");
+  if (!name) return;
+  const full = (parent ? parent.name + (parent.delimiter || folderDelim()) : folderPrefix()) + name;
+  try {
+    await invoke("create_folder", { name: full });
+    await reloadFolders();
+    toast(`Folder “${name}” created`);
+  } catch (e) { toast(String(e)); }
+}
+
+async function renameFolder(f) {
+  const d = f.delimiter || folderDelim();
+  const leaf = folderLabel(f);
+  const name = await askText("Rename Folder", leaf, "Rename");
+  if (!name || name === leaf) return;
+  if (name.includes(d)) return toast(`Folder names can't contain “${d}”`);
+  const to = f.name.slice(0, f.name.length - leaf.length) + name;
+  try {
+    await invoke("rename_folder", { from: f.name, to });
+    const moved = (n) => (isInFolder(n, f) ? to + n.slice(f.name.length) : n);
+    for (const k of [...state.pages.keys()]) if (isInFolder(k, f)) { state.pages.set(moved(k), state.pages.get(k)); state.pages.delete(k); }
+    // Rules that file mail into this folder follow it.
+    if ((prefs.rules || []).some((r) => r.folder && isInFolder(r.folder, f))) saveRules(prefs.rules.map((r) => (r.folder ? { ...r, folder: moved(r.folder) } : r)));
+    const wasHere = isInFolder(state.folder, f);
+    if (wasHere) state.folder = moved(state.folder);
+    await reloadFolders();
+    if (wasHere) selectFolder(state.folder);
+    toast(`Renamed to “${name}”`);
+  } catch (e) { toast(String(e)); }
+}
+
+async function deleteFolder(f) {
+  const label = folderLabel(f);
+  const hasSub = state.folders.some((x) => x.name !== f.name && isInFolder(x.name, f));
+  const body = `The folder${hasSub ? " and the folders inside it" : ""} will be removed. Any messages in ${hasSub ? "them" : "it"} will be moved to Trash.`;
+  if (!(await askConfirm(`Delete “${label}”?`, body, "Delete Folder"))) return;
+  try {
+    const n = await invoke("delete_folder", { name: f.name });
+    for (const k of [...state.pages.keys()]) if (isInFolder(k, f)) state.pages.delete(k);
+    const trash = state.folders.find((x) => x.role === "trash")?.name;
+    if (trash && n) state.pages.delete(trash);
+    const wasHere = isInFolder(state.folder, f);
+    await reloadFolders();
+    if (wasHere) selectFolder("INBOX");
+    toast(n ? `Folder deleted · ${countText(n)} moved to Trash` : "Folder deleted");
+  } catch (e) { toast(String(e)); }
+}
+
+$("btn-new-folder").addEventListener("click", () => newFolder());
+
+// Right-click on empty sidebar space.
+$("folders").addEventListener("contextmenu", (ev) => {
+  if (ev.target.closest(".folder, .account-head")) return;
+  ev.preventDefault();
+  showMenu(folderMenu(null), ev.clientX, ev.clientY);
+});
 
 function smartItem(view, label, onClick, count) {
   const item = el("div", "folder smart" + (state.view === view ? " active" : ""));
@@ -404,7 +529,7 @@ function selectFolder(name) {
   state.search.results = null;
   state.search.label = "";
   state.view = null;
-  $("folder-title").textContent = niceName(name);
+  $("folder-title").textContent = titleOf(name);
   renderFolders();
   showEmptyReader();
   const cached = state.pages.get(name);
@@ -717,14 +842,6 @@ function buildRow(r) {
     return row;
   }
 }
-
-// Hover buttons are added to a row only when the pointer reaches it.
-$("list").addEventListener("mouseover", (ev) => {
-  const row = ev.target.closest?.(".row");
-  if (!row || row.querySelector(".row-actions")) return;
-  const r = state.rowOf.get(Number(row.dataset.uid));
-  if (r) row.prepend(rowActions(r));
-});
 
 async function loadMore() {
   const p = state.pages.get(state.folder);
@@ -2226,7 +2343,7 @@ function runSearch() {
   if (state.view === "vip") {
     state.view = null;
     state.search.label = "";
-    $("folder-title").textContent = niceName(state.folder);
+    $("folder-title").textContent = titleOf(state.folder);
     renderFolders();
   }
   state.search.query = q;
@@ -3676,34 +3793,7 @@ async function setRowMuted(row, muted) {
   } catch (e) { toast(String(e)); }
 }
 
-// ---------- hover and swipe actions in the list ----------
-
-function rowActions(r) {
-  const box = el("div", "row-actions");
-  const latest = r.members[0];
-  const unread = r.members.some((m) => !m.seen);
-  const flagged = r.members.some((m) => m.flagged);
-  const uids = () => (state.multi.has(r.uid) && state.multi.size > 1 ? selectedUids() : r.members.map((m) => m.uid));
-  const add = (label, icon, fn, cls = "") => {
-    const b = el("button", "row-act " + cls);
-    b.type = "button";
-    b.title = label;
-    b.setAttribute("aria-label", label);
-    b.tabIndex = -1; // the keyboard has its own shortcuts (U, S, E, Del)
-    b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>`;
-    b.addEventListener("click", (ev) => { ev.stopPropagation(); fn(); });
-    b.addEventListener("mousedown", (ev) => ev.stopPropagation());
-    box.append(b);
-  };
-  add(unread ? "Mark as Read" : "Mark as Unread", unread ? '<circle cx="12" cy="12" r="5"/>' : '<circle cx="12" cy="12" r="5" fill="currentColor"/>', () => setFlagFor(uids(), "seen", unread));
-  add(flagged ? "Unflag" : "Flag", '<path d="M6 21V4M6 4h11l-2 4 2 4H6"/>', () => setFlagFor(uids(), "flagged", !flagged));
-  if (state.folder !== ALL && folderRole(state.folder) !== "archive") {
-    add("Archive", ICONS.archive || '<path d="M4 7h16v12H4zM3 4h18v3H3zM10 11h4"/>', () => archiveUids(uids()));
-  }
-  add("Delete", '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>', () => deleteSelected(uids()), "danger");
-  void latest;
-  return box;
-}
+// ---------- swipe actions in the list ----------
 
 function archiveUids(uids) {
   const archive = state.folders.find((f) => f.role === "archive")?.name;
@@ -3900,11 +3990,14 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.18.0", ["Create, rename and delete your own folders: use + next to Mailboxes, or right-click a folder",
+    "Folders inside folders are shown as a tree",
+    "The buttons that appeared over a message when you pointed at it are gone"]],
   ["0.17.0", ["Move to Junk and Not Junk (Shift+J), and Unsubscribe for mailing lists, one click where the sender supports it",
     "Mute a conversation: no notifications for its new replies",
     "Notifications per account, and do-not-disturb hours",
     "Templates, and quick replies under a message",
-    "Hover buttons on each message (read, flag, archive, delete), and swipe right to archive or left to delete",
+    "Swipe right to archive or left to delete",
     "A welcome guide, help with app-specific passwords, this What's New and an About page",
     "Smoother with very large mailboxes"]],
   ["0.16.0", ["A signature for each account and alias", "Print, Save as PDF and Save as .eml",

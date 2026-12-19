@@ -443,6 +443,7 @@ impl ImapClient {
                     name: n.name().to_string(),
                     role: role_of(n.name(), n.attributes()).to_string(),
                     selectable: !n.attributes().contains(&NameAttribute::NoSelect),
+                    delimiter: n.delimiter().map(|d| d.to_string()),
                 })
                 .collect();
             let order = |r: &str| ["inbox", "drafts", "sent", "archive", "junk", "trash"]
@@ -488,6 +489,88 @@ impl ImapClient {
         }.await)?;
         let _ = self.folders().await;
         Ok(name.to_string())
+    }
+
+    /// Creates a new mailbox. `name` is the full name, parent path included.
+    pub async fn create_folder(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() { return Err(anyhow!("Enter a name for the folder")); }
+        let list = self.folders().await?;
+        if list.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
+            return Err(anyhow!("A folder called \"{name}\" already exists"));
+        }
+        with_session!(self.fg, s, _sel => async {
+            s.create(name).await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)?;
+        let _ = self.folders().await;
+        Ok(())
+    }
+
+    /// Renames a mailbox you made (its subfolders move with it).
+    pub async fn rename_folder(&self, from: &str, to: &str) -> Result<()> {
+        let to = to.trim();
+        if to.is_empty() { return Err(anyhow!("Enter a name for the folder")); }
+        if from == to { return Ok(()); }
+        let list = self.folders().await?;
+        match list.iter().find(|f| f.name == from) {
+            None => return Err(anyhow!("That folder no longer exists")),
+            Some(f) if f.role != "other" => return Err(anyhow!("Built-in mailboxes can't be renamed")),
+            _ => {}
+        }
+        if list.iter().any(|f| f.name.eq_ignore_ascii_case(to) && f.name != from) {
+            return Err(anyhow!("A folder called \"{to}\" already exists"));
+        }
+        with_session!(self.fg, s, sel => async {
+            if sel.lock().unwrap().is_some() {
+                let _ = s.close().await;
+                *sel.lock().unwrap() = None;
+            }
+            s.rename(from, to).await?;
+            Ok::<_, anyhow::Error>(())
+        }.await)?;
+        let _ = self.folders().await;
+        Ok(())
+    }
+
+    /// Deletes a mailbox you made, and its subfolders. Their messages are moved to Trash first.
+    /// Returns how many messages went to Trash.
+    pub async fn delete_folder(&self, name: &str) -> Result<u32> {
+        let list = self.folders().await?;
+        match list.iter().find(|f| f.name == name) {
+            None => return Err(anyhow!("That folder no longer exists")),
+            Some(f) if f.role != "other" => return Err(anyhow!("Built-in mailboxes can't be deleted")),
+            _ => {}
+        }
+        let trash = self.folder_for("trash", "Deleted Messages").await?;
+        // Subfolders first, deepest first, then the folder itself.
+        let mut doomed: Vec<Folder> = list
+            .iter()
+            .filter(|f| f.name == name || f.delimiter.as_deref().is_some_and(|d| f.name.starts_with(&format!("{name}{d}"))))
+            .cloned()
+            .collect();
+        if doomed.iter().any(|f| f.role != "other") {
+            return Err(anyhow!("This folder holds a built-in mailbox and can't be deleted"));
+        }
+        doomed.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+        let moved = with_session!(self.fg, s, sel => async {
+            let mut moved = 0u32;
+            for f in &doomed {
+                if f.selectable {
+                    *sel.lock().unwrap() = None;
+                    let mb = s.select(&f.name).await?;
+                    if mb.exists > 0 {
+                        s.copy("1:*", &trash).await?;
+                        moved += mb.exists;
+                    }
+                    let _ = s.close().await;
+                }
+                s.delete(&f.name).await?;
+            }
+            Ok::<_, anyhow::Error>(moved)
+        }.await)?;
+        let _ = self.folders().await;
+        Ok(moved)
     }
 
     /// UIDs in `folder` of the message with this Message-ID.

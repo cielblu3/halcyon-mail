@@ -22,7 +22,8 @@ Halcyon Mail is an independent project. It is not made by, affiliated with, or e
 
 **Reading and organising**
 - Click a message to read it. ↑/↓ (or J/K) move through the list; F6 jumps between mailboxes, messages and the reading pane.
-- Hover over a message for quick buttons: mark read/unread, flag, archive, delete. On a touchscreen or touchpad, swipe right to archive or left to delete.
+- On a touchscreen or touchpad, swipe a message right to archive or left to delete.
+- Folders: click + next to Mailboxes to make a new folder. Right-click one of your folders to make a folder inside it, rename it or delete it (its messages go to Trash first).
 - Right-click a message for everything else: snooze, mute the conversation, Move to Junk, Move to, VIP, rules, Print, Save as PDF or .eml.
 - Newsletters show an Unsubscribe link above the message.
 - Select several messages with Ctrl+click or Shift+click and act on them together, or drag them onto a mailbox.
@@ -117,7 +118,8 @@ cargo run -p mail-core --example smoke
   notifications and scheduled sends keep running); it opens again from the tray icon or a notification
 - Junk: Move to Junk / Not Junk (Shift+J or the warning button), and Unsubscribe for mailing lists (one click where supported)
 - Mute a conversation, notifications per account, and do-not-disturb hours
-- Templates and quick replies; hover buttons and swipe actions in the message list
+- Templates and quick replies; swipe actions in the message list
+- Create, rename and delete your own folders, shown as a tree
 - Welcome guide, What's New and an About page (Settings › About)
 - Stays quick with very large mailboxes: the list draws in chunks and selection updates only what changed
 - Several accounts: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its

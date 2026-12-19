@@ -7,6 +7,9 @@ pub struct Folder {
     /// Role hint for the UI: inbox, sent, drafts, trash, junk, archive or other.
     pub role: String,
     pub selectable: bool,
+    /// Hierarchy separator ("/" or "."), for subfolders.
+    #[serde(default)]
+    pub delimiter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
