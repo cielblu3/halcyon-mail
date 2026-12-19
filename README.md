@@ -13,6 +13,33 @@ Halcyon Mail is an independent project. It is not made by, affiliated with, or e
 - `src-tauri`: the desktop app. Exposes mail-core to the UI as Tauri commands.
 - `ui`: the interface (plain HTML/CSS/JS, no framework, no build step).
 
+## User guide
+
+**Getting started**
+1. Download and run `Halcyon Mail.exe` (or the installer) from the latest release.
+2. Create an app-specific password for your Apple ID (see below), then sign in with your iCloud address and that password.
+3. Add more accounts any time in Settings (gear at the bottom left, or Ctrl+,) › Accounts › Add Account.
+
+**Reading and organising**
+- Click a message to read it. ↑/↓ (or J/K) move through the list; F6 jumps between mailboxes, messages and the reading pane.
+- Hover over a message for quick buttons: mark read/unread, flag, archive, delete. On a touchscreen or touchpad, swipe right to archive or left to delete.
+- Right-click a message for everything else: snooze, mute the conversation, Move to Junk, Move to, VIP, rules, Print, Save as PDF or .eml.
+- Newsletters show an Unsubscribe link above the message.
+- Select several messages with Ctrl+click or Shift+click and act on them together, or drag them onto a mailbox.
+
+**Writing**
+- N writes a new message, R replies, Shift+R replies all, F forwards. Ctrl+Enter sends; Esc closes and keeps a draft.
+- The arrow next to Send schedules the message for later. Undo Send gives you a few seconds to change your mind.
+- Signatures (one per address) and templates live in Settings › Composing. Use the Templates button in the editor toolbar to insert or save one; your first templates also appear as quick replies under a message.
+
+**Notifications and background**
+- New mail arrives instantly and shows a Windows notification; click it to open the message.
+- Settings › General: turn notifications off per account, set do-not-disturb hours, keep the app running in the tray, start with Windows, and use less memory in the background.
+- Mute a busy conversation from its right-click menu to stop notifications for new replies.
+
+**Keyboard**
+Press ? in the app for every shortcut.
+
 ## Before you start: app-specific password
 
 iCloud won't accept your Apple ID password from third-party apps. Create an app-specific password:
@@ -88,6 +115,11 @@ cargo run -p mail-core --example smoke
   Shift+F10 for a message's menu, focus kept inside dialogs, reduced motion and high-contrast support
 - Low memory in the background: a minute after the window goes to the tray its web view is closed (mail checks,
   notifications and scheduled sends keep running); it opens again from the tray icon or a notification
+- Junk: Move to Junk / Not Junk (Shift+J or the warning button), and Unsubscribe for mailing lists (one click where supported)
+- Mute a conversation, notifications per account, and do-not-disturb hours
+- Templates and quick replies; hover buttons and swipe actions in the message list
+- Welcome guide, What's New and an About page (Settings › About)
+- Stays quick with very large mailboxes: the list draws in chunks and selection updates only what changed
 - Several accounts: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its
   own sidebar section, plus All Inboxes with everyone's mail together. Replies go out from the account the mail came to
 - Search (Ctrl+F): instant results from loaded mail, then a full search of the mailbox on iCloud (sender, recipients, subject, body)
@@ -116,7 +148,7 @@ cargo run -p mail-core --example smoke
 
 ## Next ideas
 
-Auto-update.
+Auto-update and code signing.
 
 ## Screenshots
 

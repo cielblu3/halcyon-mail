@@ -109,6 +109,9 @@ const DEFAULT_SETTINGS = {
   fromEmail: "",
   signature: "",
   signatures: {},
+  templates: [],
+  unsubscribed: [],
+  swipeActions: true,
   quoteReplies: true,
   undoSendDelay: "10",
   markRead: "open",
@@ -284,6 +287,7 @@ async function removeAccount(email) {
 $("btn-signout").addEventListener("click", () => removeAccount(state.acct));
 
 async function enterApp(saved) {
+  loadMuted();
   state.account = saved;
   state.acct = saved.email;
   try { state.accounts = await rawInvoke("list_accounts"); } catch { state.accounts = null; }
@@ -309,6 +313,7 @@ async function enterApp(saved) {
   // Other accounts' Inboxes, for their badges and All Inboxes.
   for (const a of state.accounts) if (a.email !== state.acct) refreshOtherInbox(a.email);
   openPendingMessage(); // the window was opened by clicking a notification
+  greetAfterSignIn();
 }
 
 // ---------- folders ----------
@@ -513,7 +518,12 @@ const SORTS = {
   unread: ["Unread First", (a, b) => (a.seen - b.seen) || cmpDate(b, a)],
   flagged: ["Flagged First", (a, b) => (b.flagged - a.flagged) || cmpDate(b, a)],
 };
-function cmpDate(a, b) { return (Date.parse(a.date) || 0) - (Date.parse(b.date) || 0) || a.uid - b.uid; }
+/** Message time in ms, parsed once and kept on the message (sorting large mailboxes parses a lot). */
+function msgTime(m) {
+  if (m._t === undefined || m._td !== m.date) { m._t = Date.parse(m.date) || 0; m._td = m.date; }
+  return m._t;
+}
+function cmpDate(a, b) { return msgTime(a) - msgTime(b) || a.uid - b.uid; }
 
 function normSubject(s) {
   return (s || "").replace(/^\s*((re|fw|fwd|aw|sv|wg|antw)\s*(\[\d+\])?\s*[:：]\s*)+/i, "").trim().toLowerCase();
@@ -583,13 +593,96 @@ function rowSenders(row) {
   return names.slice(0, 3).join(", ");
 }
 
+// The list draws rows in chunks: the first RENDER_CHUNK, then more as you scroll or move down
+// with the keyboard. A mailbox with tens of thousands of loaded messages stays responsive.
+const RENDER_CHUNK = 200;
+state.renderLimit = RENDER_CHUNK;
+state.renderFolder = null;
+
 function renderList() {
   const p = state.pages.get(state.folder);
   if (!p) return;
   const list = $("list");
   const scroll = list.scrollTop;
   const frag = document.createDocumentFragment();
-  for (const r of computeRows()) {
+  const key = state.folder + "\u0001" + (state.search.results ? "s" : "");
+  if (state.renderFolder !== key) { state.renderFolder = key; state.renderLimit = RENDER_CHUNK; }
+  const rows = computeRows();
+  // Keep the selected row drawn.
+  const selIdx = state.selected != null ? rows.findIndex((r) => r.uid === state.selected) : -1;
+  if (selIdx >= state.renderLimit) state.renderLimit = selIdx + RENDER_CHUNK;
+  for (const r of rows.slice(0, state.renderLimit)) frag.append(buildRow(r));
+  appendListFooter(frag, p);
+  list.replaceChildren(frag);
+  list.scrollTop = scroll;
+  syncActiveDescendant();
+  updateFolderCount(p);
+}
+
+function appendListFooter(frag, p) {
+  const searching = !!state.search.results;
+  if (state.rows.length > state.renderLimit) frag.append(el("div", "more list-more-rows", "…"));
+  else if (searching) {
+    if (state.search.busy) frag.append(el("div", "more", "Searching iCloud…"));
+    else if (!state.rows.length) frag.append(el("div", "more", "No results"));
+  } else if (p.messages.length < p.total) frag.append(el("div", "more", "Loading more…"));
+  else if (!p.messages.length) frag.append(el("div", "more", "No messages"));
+}
+
+/** Draws the next chunk of rows below the ones on screen (no full redraw). */
+function renderMoreRows() {
+  const p = state.pages.get(state.folder);
+  if (!p || state.rows.length <= state.renderLimit) return false;
+  const list = $("list");
+  const from = state.renderLimit;
+  state.renderLimit += RENDER_CHUNK;
+  list.querySelectorAll(":scope > .more").forEach((m) => m.remove());
+  const frag = document.createDocumentFragment();
+  for (const r of state.rows.slice(from, state.renderLimit)) frag.append(buildRow(r));
+  appendListFooter(frag, p);
+  list.append(frag);
+  return true;
+}
+
+/** Makes sure the row at this index is drawn (keyboard moves past the drawn part). */
+function ensureRowRendered(index) {
+  while (index >= state.renderLimit && renderMoreRows()) { /* keep drawing */ }
+}
+
+function updateFolderCount(p) {
+  const searching = !!state.search.results;
+  if (searching) {
+    const n = state.search.results.length;
+    $("folder-count").textContent = state.search.label
+      ? `${n} message${n === 1 ? "" : "s"} from ${state.search.label}`
+      : `${n} result${n === 1 ? "" : "s"} for “${state.search.query}”`;
+  } else {
+    let unread = 0;
+    for (const m of p.messages) if (!m.seen) unread++;
+    $("folder-count").textContent = `${p.total} messages${unread ? `, ${unread} unread` : ""}`;
+  }
+  $("btn-empty-trash").classList.toggle("hidden", folderRole(state.folder) !== "trash" || !p.total || searching);
+}
+
+/** Redraws just these rows in place (after a flag or read change), instead of the whole list. */
+function refreshRows(uids) {
+  const sort = settings.sort;
+  if (sort === "unread" || sort === "flagged") return renderList(); // their order may change
+  const done = new Set();
+  for (const uid of uids) {
+    const r = state.rowOf.get(uid);
+    if (!r || done.has(r)) continue;
+    done.add(r);
+    const old = document.getElementById("row-" + r.uid);
+    if (old) old.replaceWith(buildRow(r));
+  }
+  const p = state.pages.get(state.folder);
+  if (p) updateFolderCount(p);
+  syncActiveDescendant();
+}
+
+function buildRow(r) {
+  {
     const latest = r.members[0];
     const unread = r.members.some((m) => !m.seen);
     const row = el("div", "row" + (unread ? " unread" : "") + (isSelected(r.uid) ? " selected" : ""));
@@ -619,29 +712,19 @@ function renderList() {
     const bottom = el("div", "bottom");
     bottom.append(el("span", "subject", latest.subject));
     if (r.members.some((m) => m.flagged)) bottom.append(el("span", "flag", "⚑"));
+    if (isMutedRow(r)) { const mu = el("span", "muted-icon", "🔕"); mu.title = "Muted conversation"; bottom.append(mu); }
     row.append(top, bottom);
-    frag.append(row);
+    return row;
   }
-  const searching = !!state.search.results;
-  if (searching) {
-    if (state.search.busy) frag.append(el("div", "more", "Searching iCloud…"));
-    else if (!state.rows.length) frag.append(el("div", "more", "No results"));
-  } else if (p.messages.length < p.total) frag.append(el("div", "more", "Loading more…"));
-  else if (!p.messages.length) frag.append(el("div", "more", "No messages"));
-  list.replaceChildren(frag);
-  list.scrollTop = scroll;
-  syncActiveDescendant();
-  if (searching) {
-    const n = state.search.results.length;
-    $("folder-count").textContent = state.search.label
-      ? `${n} message${n === 1 ? "" : "s"} from ${state.search.label}`
-      : `${n} result${n === 1 ? "" : "s"} for “${state.search.query}”`;
-  } else {
-    const unread = p.messages.filter((m) => !m.seen).length;
-    $("folder-count").textContent = `${p.total} messages${unread ? `, ${unread} unread` : ""}`;
-  }
-  $("btn-empty-trash").classList.toggle("hidden", folderRole(state.folder) !== "trash" || !p.total || searching);
 }
+
+// Hover buttons are added to a row only when the pointer reaches it.
+$("list").addEventListener("mouseover", (ev) => {
+  const row = ev.target.closest?.(".row");
+  if (!row || row.querySelector(".row-actions")) return;
+  const r = state.rowOf.get(Number(row.dataset.uid));
+  if (r) row.prepend(rowActions(r));
+});
 
 async function loadMore() {
   const p = state.pages.get(state.folder);
@@ -680,12 +763,23 @@ $("list").addEventListener("dblclick", (ev) => {
 
 $("list").addEventListener("scroll", () => {
   const l = $("list");
-  if (l.scrollTop + l.clientHeight > l.scrollHeight - 300) loadMore();
+  if (l.scrollTop + l.clientHeight > l.scrollHeight - 600) { if (!renderMoreRows()) loadMore(); }
 }, { passive: true });
 
+/** uid -> message, rebuilt only when the array (or its length) changes. */
+const uidIndexes = new WeakMap();
+function indexOf(arr) {
+  if (!arr) return null;
+  let ix = uidIndexes.get(arr);
+  if (!ix || ix.len !== arr.length) {
+    ix = { len: arr.length, map: new Map(arr.map((m) => [m.uid, m])) };
+    uidIndexes.set(arr, ix);
+  }
+  return ix.map;
+}
 function summary(uid) {
-  return state.pages.get(state.folder)?.messages.find((m) => m.uid === uid)
-    || state.search.results?.find((m) => m.uid === uid);
+  const m = indexOf(state.pages.get(state.folder)?.messages)?.get(uid);
+  return m && m.uid === uid ? m : indexOf(state.search.results)?.get(uid);
 }
 
 // ---------- multiple selection ----------
@@ -763,13 +857,20 @@ function renderBulkPane() {
   $("reader").replaceChildren(box);
 }
 
+let lastMarked = new Set();
 function markSelectedRow() {
-  for (const r of $("list").querySelectorAll(".row")) {
-    const uid = Number(r.dataset.uid);
+  const now = new Set(state.multi.size ? state.multi : state.selected != null ? [state.selected] : []);
+  if (state.selected != null) ensureRowRendered(state.rows.findIndex((r) => r.uid === state.selected));
+  const touched = new Set([...lastMarked, ...now]);
+  for (const uid of touched) {
+    const r = document.getElementById("row-" + uid);
+    if (!r) continue;
+    const row = state.rowOf.get(uid);
     r.classList.toggle("selected", isSelected(uid));
-    r.classList.toggle("unread", !summary(uid)?.seen);
+    r.classList.toggle("unread", row ? row.members.some((m) => !m.seen) : !summary(uid)?.seen);
     r.setAttribute("aria-selected", String(isSelected(uid)));
   }
+  lastMarked = now;
   syncActiveDescendant();
   $("list").querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
 }
@@ -1109,6 +1210,8 @@ function renderMessage(m) {
   meta.append(el("div", "subject", m.subject));
   head.append(avatar(m.from), meta, el("div", "msg-date", longDate(m.date)));
   $("reader").replaceChildren(head, ...messageParts(m, () => renderMessage(m), false));
+  const qr = quickReplies(m);
+  if (qr) $("reader").append(qr);
 }
 
 /** Attachments, notices and the sandboxed body of one message. */
@@ -1116,6 +1219,7 @@ function messageParts(m, rerender, autoHeight) {
   const parts = [];
   if (m.attachments.length) parts.push(attachmentStrip(m));
 
+  if (m.unsubscribe && !isDraftsFolder(m.folder)) parts.push(unsubscribeBar(m));
   if (isDraftsFolder(m.folder)) {
     const bar = el("div", "image-bar");
     const btn = el("button", "btn primary small-btn", "Edit Draft");
@@ -1296,7 +1400,7 @@ function setFlagFor(uids, flag, on) {
   if (!list.length) return;
   if (flag === "seen") clearTimeout(openMessage.readTimer);
   for (const s of list) s[flag] = on;
-  renderList();
+  refreshRows(list.map((s) => s.uid));
   renderFolders();
   if (state.multi.size > 1) renderBulkPane();
   if (folder === "INBOX") reportUnread();
@@ -1425,6 +1529,12 @@ $("list").addEventListener("contextmenu", (ev) => {
   items.push(
     { label: anyUnread ? "Mark as Read" : "Mark as Unread", icon: anyUnread ? '<circle cx="12" cy="12" r="5"/>' : '<circle cx="12" cy="12" r="5" fill="currentColor"/>', action: () => setFlagFor(uids, "seen", anyUnread) },
     { label: anyUnflagged ? "Flag" : "Unflag", icon: '<path d="M6 21V4M6 4h11l-2 4 2 4H6"/>', action: () => setFlagFor(uids, "flagged", anyUnflagged) },
+    ...(state.folder === ALL ? [] : [folderRole(state.folder) === "junk"
+      ? { label: "Not Junk", icon: ICON_JUNK, action: () => notJunk(uids) }
+      : { label: "Move to Junk", icon: ICON_JUNK, action: () => moveToJunk(uids) }]),
+    ...(state.multi.size <= 1 ? [isMutedRow(state.rowOf.get(uid))
+      ? { label: "Unmute Conversation", icon: ICON_BELL, action: () => setRowMuted(state.rowOf.get(uid), false) }
+      : { label: "Mute Conversation", icon: ICON_MUTE, action: () => setRowMuted(state.rowOf.get(uid), true) }] : []),
     folderRole(state.folder) === "snoozed"
       ? { label: "Unsnooze Now", icon: ICONS.snoozed, action: () => unsnoozeUids(uids) }
       : { label: "Snooze", icon: ICONS.snoozed, submenu: snoozeItems(uids) },
@@ -1579,6 +1689,7 @@ function isDraftsFolder(name) {
 document.querySelector(".reader-toolbar").addEventListener("click", (ev) => {
   const a = ev.target.closest("[data-action]")?.dataset.action;
   if (a === "delete") deleteSelected();
+  else if (a === "junk") { if (folderRole(state.folder) === "junk") notJunk(selectedUids()); else moveToJunk(selectedUids()); }
   else if (a === "move") {
     const r = ev.target.closest("[data-action]").getBoundingClientRect();
     showMenu(moveItems(selectedUids()), r.left, r.bottom + 4);
@@ -1992,7 +2103,7 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "s" && ev.ctrlKey) { ev.preventDefault(); saveDraft(false); }
     return;
   }
-  if (!$("confirm").classList.contains("hidden")) return;
+  if (!$("confirm").classList.contains("hidden") || ["welcome", "whats-new", "ask-text"].some((id) => !$(id).classList.contains("hidden"))) return;
   if (ev.key === "Escape" && document.querySelector(".ctx-menu")) { closeMenus(); return; }
   if ($("app").classList.contains("hidden") || ev.target.matches("input, textarea")) return;
   if (ev.ctrlKey && (ev.key === "a" || ev.key === "A")) { selectAll(); ev.preventDefault(); return; }
@@ -2018,6 +2129,7 @@ document.addEventListener("keydown", (ev) => {
       ev.preventDefault(); break;
     }
     case "Delete": case "Backspace": deleteSelected(); break;
+    case "J": if (state.folder !== ALL) { if (folderRole(state.folder) === "junk") notJunk(selectedUids()); else moveToJunk(selectedUids()); } ev.preventDefault(); break;
     case "r": reply(false); ev.preventDefault(); break;
     case "R": reply(true); ev.preventDefault(); break;
     case "f": forward(); ev.preventDefault(); break;
@@ -2063,6 +2175,9 @@ function openSettings() {
   renderVipSettings();
   renderAccountsSettings();
   renderSignatureSettings();
+  renderTemplatesSettings();
+  renderNotifySettings();
+  loadAppInfo();
   rememberFocus();
   $("settings").classList.remove("hidden");
   document.querySelector(".settings .tab.active")?.focus();
@@ -3376,7 +3491,7 @@ function restoreFocus() {
 }
 
 function openDialogEl() {
-  for (const id of ["confirm", "when", "shortcuts", "settings", "compose"]) {
+  for (const id of ["ask-text", "confirm", "when", "welcome", "whats-new", "shortcuts", "settings", "compose"]) {
     const d = $(id);
     if (d && !d.classList.contains("hidden")) return d;
   }
@@ -3425,11 +3540,19 @@ document.addEventListener("keydown", (ev) => {
   set("#c-editor", { role: "textbox", "aria-multiline": "true", "aria-label": "Message" });
   labelIconButtons();
   // Buttons added later (rules, attachments, compose tools) get labels too.
-  let pending = false;
-  new MutationObserver(() => {
-    if (pending) return;
-    pending = true;
-    requestAnimationFrame(() => { pending = false; labelIconButtons(); });
+  let pending = new Set();
+  new MutationObserver((records) => {
+    for (const rec of records) {
+      if (rec.target.closest?.("#list")) continue; // rows label themselves; scanning them is slow
+      for (const n of rec.addedNodes) if (n.nodeType === 1) pending.add(n);
+    }
+    if (pending.size === 0 || pending.scheduled) return;
+    pending.scheduled = true;
+    requestAnimationFrame(() => {
+      const nodes = [...pending];
+      pending = new Set();
+      for (const n of nodes) if (n.isConnected) { if (n.matches("button[title]") && !n.textContent.trim() && !n.getAttribute("aria-label")) labelIconButtons(n.parentElement || n); else labelIconButtons(n); }
+    });
   }).observe(document.body, { childList: true, subtree: true });
 })();
 
@@ -3463,3 +3586,376 @@ document.addEventListener("keydown", (ev) => {
     openRowMenuFromKeyboard();
   }
 });
+
+// ---------- Junk, Not Junk and Unsubscribe ----------
+
+const ICON_JUNK = '<path d="M12 3 3 19h18zM12 9v5M12 16.5v.5"/>';
+const ICON_MUTE = '<path d="M6 9v4l-2 3h12M18 13V9a6 6 0 0 0-9.5-4.9M3 3l18 18M10 19a2 2 0 0 0 4 0"/>';
+const ICON_BELL = '<path d="M6 9a6 6 0 0 1 12 0v4l2 3H4l2-3zM10 19a2 2 0 0 0 4 0"/>';
+
+function junkFolder() { return state.folders.find((f) => f.role === "junk")?.name; }
+
+function moveToJunk(uids) {
+  const junk = junkFolder();
+  if (!junk) return toast("No Junk mailbox found");
+  if (uids.length) moveSelected(junk, uids);
+}
+
+function notJunk(uids) {
+  if (uids.length) moveSelected(state.folders.find((f) => f.role === "inbox")?.name || "INBOX", uids);
+}
+
+function unsubscribeBar(m) {
+  const bar = el("div", "image-bar unsub-bar");
+  const sender = emailOf(m.from) || "";
+  const done = (settings.unsubscribed || []).includes(sender);
+  bar.append(el("span", null, done ? "You asked to unsubscribe from this mailing list." : "This message is from a mailing list."));
+  if (!done) {
+    const b = el("button", "link-btn", "Unsubscribe");
+    b.addEventListener("click", () => unsubscribe(m));
+    bar.append(b);
+  }
+  return bar;
+}
+
+async function unsubscribe(m) {
+  const u = m.unsubscribe;
+  const who = displayName(m.from);
+  const how = u.one_click ? "Halcyon Mail will tell the sender right away." : u.http ? "The sender's unsubscribe page opens in your browser." : "A message asking to unsubscribe is prepared for you to send.";
+  if (!(await askConfirm(`Unsubscribe from ${who}?`, how, "Unsubscribe"))) return;
+  const sender = emailOf(m.from) || "";
+  const remember = () => { settings.unsubscribed = [...new Set([...(settings.unsubscribed || []), sender])].slice(-500); saveSettings(); };
+  try {
+    if (u.one_click && u.http) {
+      await rawInvoke("unsubscribe_one_click", { url: u.http });
+      remember();
+      toast(`Unsubscribed from ${who}. It can take a few days to stop.`, 4000);
+    } else if (u.http) {
+      openExternal(u.http);
+      remember();
+    } else if (u.mailto) {
+      const [addr, query = ""] = u.mailto.replace(/^mailto:/i, "").split("?");
+      const q = new URLSearchParams(query);
+      openCompose({ to: decodeURIComponent(addr), subject: q.get("subject") || "unsubscribe", html: textToHtml(q.get("body") || "unsubscribe"), ...fromFor(m), title: "Unsubscribe" });
+      remember();
+    }
+  } catch (e) {
+    if (u.http) { openExternal(u.http); remember(); }
+    else toast(String(e), 5000);
+  }
+  if (state.current === m) renderMessage(m);
+}
+
+// ---------- muted conversations ----------
+
+state.muted = new Set();
+const normId = (id) => (id || "").trim().replace(/^</, "").replace(/>$/, "").toLowerCase();
+
+async function loadMuted() {
+  try { const ids = await rawInvoke("muted_ids"); state.muted = new Set((ids || []).map(normId)); } catch {}
+}
+
+function rowIds(row) {
+  const ids = new Set();
+  for (const m of row?.members || []) [m.message_id, ...(m.in_reply_to || []), ...(m.references || [])].forEach((i) => { if (i) ids.add(normId(i)); });
+  return [...ids];
+}
+
+function isMutedRow(row) {
+  if (!row || !state.muted?.size) return false;
+  return rowIds(row).some((i) => state.muted.has(i));
+}
+
+async function setRowMuted(row, muted) {
+  if (!row) return;
+  try {
+    const ids = await rawInvoke("set_muted", { ids: rowIds(row), muted });
+    state.muted = new Set((ids || []).map(normId));
+    renderList();
+    toast(muted ? "Conversation muted: no notifications for new replies" : "Conversation unmuted");
+  } catch (e) { toast(String(e)); }
+}
+
+// ---------- hover and swipe actions in the list ----------
+
+function rowActions(r) {
+  const box = el("div", "row-actions");
+  const latest = r.members[0];
+  const unread = r.members.some((m) => !m.seen);
+  const flagged = r.members.some((m) => m.flagged);
+  const uids = () => (state.multi.has(r.uid) && state.multi.size > 1 ? selectedUids() : r.members.map((m) => m.uid));
+  const add = (label, icon, fn, cls = "") => {
+    const b = el("button", "row-act " + cls);
+    b.type = "button";
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.tabIndex = -1; // the keyboard has its own shortcuts (U, S, E, Del)
+    b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>`;
+    b.addEventListener("click", (ev) => { ev.stopPropagation(); fn(); });
+    b.addEventListener("mousedown", (ev) => ev.stopPropagation());
+    box.append(b);
+  };
+  add(unread ? "Mark as Read" : "Mark as Unread", unread ? '<circle cx="12" cy="12" r="5"/>' : '<circle cx="12" cy="12" r="5" fill="currentColor"/>', () => setFlagFor(uids(), "seen", unread));
+  add(flagged ? "Unflag" : "Flag", '<path d="M6 21V4M6 4h11l-2 4 2 4H6"/>', () => setFlagFor(uids(), "flagged", !flagged));
+  if (state.folder !== ALL && folderRole(state.folder) !== "archive") {
+    add("Archive", ICONS.archive || '<path d="M4 7h16v12H4zM3 4h18v3H3zM10 11h4"/>', () => archiveUids(uids()));
+  }
+  add("Delete", '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>', () => deleteSelected(uids()), "danger");
+  void latest;
+  return box;
+}
+
+function archiveUids(uids) {
+  const archive = state.folders.find((f) => f.role === "archive")?.name;
+  if (!archive) return toast("No Archive mailbox found");
+  moveSelected(archive, uids);
+}
+
+/** Swipe a row (touch, pen or two-finger touchpad): right archives, left deletes. */
+(function setUpSwipe() {
+  const list = $("list");
+  const THRESHOLD = 110;
+  let drag = null;
+  const rowUids = (row) => { const r = state.rowOf.get(Number(row.dataset.uid)); return r ? r.members.map((m) => m.uid) : [Number(row.dataset.uid)]; };
+  const finish = (row, dx) => {
+    row.style.transform = "";
+    row.classList.remove("swiping", "swipe-left", "swipe-right");
+    if (Math.abs(dx) < THRESHOLD || settings.swipeActions === false) return;
+    if (dx > 0) { if (state.folder !== ALL) archiveUids(rowUids(row)); }
+    else deleteSelected(rowUids(row));
+  };
+  const show = (row, dx) => {
+    row.classList.add("swiping");
+    row.classList.toggle("swipe-right", dx > 30);
+    row.classList.toggle("swipe-left", dx < -30);
+    row.style.transform = `translateX(${Math.max(-160, Math.min(160, dx))}px)`;
+  };
+  list.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType === "mouse" || settings.swipeActions === false) return;
+    const row = ev.target.closest(".row");
+    if (row) drag = { row, x: ev.clientX, y: ev.clientY, dx: 0, active: false, id: ev.pointerId };
+  });
+  list.addEventListener("pointermove", (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+    if (!drag.active && Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.5) { drag.active = true; drag.row.setPointerCapture(ev.pointerId); }
+    if (drag.active) { drag.dx = dx; show(drag.row, dx); ev.preventDefault(); }
+  });
+  const end = () => { if (drag?.active) finish(drag.row, drag.dx); drag = null; };
+  list.addEventListener("pointerup", end);
+  list.addEventListener("pointercancel", () => { if (drag) { drag.row.style.transform = ""; drag.row.classList.remove("swiping", "swipe-left", "swipe-right"); } drag = null; });
+  // Two-finger touchpad swipes arrive as horizontal wheel events.
+  let wheel = null;
+  list.addEventListener("wheel", (ev) => {
+    if (settings.swipeActions === false || Math.abs(ev.deltaX) <= Math.abs(ev.deltaY)) return;
+    const row = ev.target.closest(".row");
+    if (!row) return;
+    ev.preventDefault();
+    if (!wheel || wheel.row !== row) wheel = { row, dx: 0 };
+    wheel.dx -= ev.deltaX;
+    show(row, wheel.dx);
+    clearTimeout(wheel.timer);
+    wheel.timer = setTimeout(() => { const w = wheel; wheel = null; if (w) finish(w.row, w.dx); }, 160);
+  }, { passive: false });
+})();
+
+// ---------- templates and quick replies ----------
+
+function templates() { return Array.isArray(settings.templates) ? settings.templates : []; }
+
+function saveTemplates(list) { settings.templates = list; saveSettings(); }
+
+/** Asks for a line of text in an in-app dialog. Resolves to the text, or null when cancelled. */
+function askText(title, value = "", okLabel = "Save") {
+  return new Promise((resolve) => {
+    const dlg = $("ask-text");
+    $("ask-text-title").textContent = title;
+    $("ask-text-input").value = value;
+    $("ask-text-ok").textContent = okLabel;
+    rememberFocus();
+    dlg.classList.remove("hidden");
+    $("ask-text-input").focus();
+    $("ask-text-input").select();
+    const done = (v) => {
+      dlg.classList.add("hidden");
+      $("ask-text-form").onsubmit = $("ask-text-cancel").onclick = dlg.onkeydown = null;
+      restoreFocus();
+      resolve(v);
+    };
+    $("ask-text-form").onsubmit = (ev) => { ev.preventDefault(); const v = $("ask-text-input").value.trim(); if (v) done(v); };
+    $("ask-text-cancel").onclick = () => done(null);
+    dlg.onkeydown = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); done(null); } };
+  });
+}
+
+/** The message text without the signature and quoted original, for saving as a template. */
+function composedBody() {
+  const clone = editor.cloneNode(true);
+  clone.querySelectorAll(".signature, blockquote").forEach((n) => n.remove());
+  return clone.innerHTML.replace(/(<div><br><\/div>\s*)+$/i, "").trim();
+}
+
+function insertTemplate(t) {
+  editor.focus();
+  if (!editor.contains(getSelection().anchorNode)) placeCaretAtStart(editor);
+  document.execCommand("insertHTML", false, t.html);
+  if (!$("c-subject").value.trim() && t.subject) $("c-subject").value = t.subject;
+  composeCtx.dirty = true;
+}
+
+$("btn-templates").addEventListener("click", (ev) => {
+  const r = ev.currentTarget.getBoundingClientRect();
+  const items = templates().map((t) => ({ label: t.name, action: () => insertTemplate(t) }));
+  if (items.length) items.push({ sep: true });
+  items.push({ label: "Save as Template…", icon: ICON_SAVE, action: async () => {
+    const html = composedBody();
+    if (!editor.innerText.trim() || !html) return toast("Write something first");
+    const name = await askText("Name this template", $("c-subject").value.replace(/^(re|fwd?):\s*/i, ""));
+    if (!name) return;
+    saveTemplates([...templates().filter((t) => t.name !== name), { name, html, subject: $("c-subject").value.trim() }]);
+    toast(`Saved template “${name}”`);
+  } });
+  showMenu(items, r.left, r.bottom + 4);
+});
+
+function renderTemplatesSettings() {
+  const box = $("templates-list");
+  box.replaceChildren();
+  for (const t of templates()) {
+    const row = el("div", "setting");
+    const text = el("div", "acct-text");
+    const preview = el("div", "muted small", (new DOMParser().parseFromString(t.html, "text/html").body.textContent || "").slice(0, 80));
+    text.append(el("div", "acct-email", t.name), preview);
+    const ren = el("button", "btn secondary small-btn", "Rename");
+    ren.type = "button";
+    ren.addEventListener("click", async () => {
+      const name = await askText("Rename template", t.name);
+      if (name) { saveTemplates(templates().map((x) => (x === t ? { ...x, name } : x))); renderTemplatesSettings(); }
+    });
+    const del = el("button", "btn secondary small-btn", "Delete");
+    del.type = "button";
+    del.addEventListener("click", () => { saveTemplates(templates().filter((x) => x !== t)); renderTemplatesSettings(); });
+    const btns = el("span", "pair");
+    btns.append(ren, del);
+    row.append(text, btns);
+    box.append(row);
+  }
+}
+
+$("btn-new-template").addEventListener("click", () => {
+  closeSettings();
+  openCompose({ title: "New Template", html: "<div><br></div>" });
+  toast("Write the template, then Templates › Save as Template", 4000);
+});
+
+/** Quick replies under a single message: one click starts a reply with the template in it. */
+function quickReplies(m) {
+  const list = templates().slice(0, 5);
+  if (!list.length || isDraftsFolder(m.folder) || folderRole(m.folder) === "sent") return null;
+  const bar = el("div", "quick-replies");
+  bar.setAttribute("aria-label", "Quick replies");
+  bar.append(el("span", "muted small", "Quick reply:"));
+  for (const t of list) {
+    const b = el("button", "chip-btn", t.name);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      state.current = m;
+      reply(false);
+      placeCaretAtStart(editor);
+      document.execCommand("insertHTML", false, t.html);
+      composeCtx.dirty = true;
+    });
+    bar.append(b);
+  }
+  return bar;
+}
+
+// ---------- notifications per account and do not disturb ----------
+
+function renderNotifySettings() {
+  const box = $("notify-accounts");
+  box.replaceChildren();
+  if (state.accounts.length > 1) {
+    for (const a of state.accounts) {
+      const row = el("label", "setting");
+      row.append(el("span", null, `Notify for ${a.email}`));
+      const sw = el("input", "switch");
+      sw.type = "checkbox";
+      sw.checked = !(prefs.quiet_accounts || []).some((q) => q.toLowerCase() === a.email.toLowerCase());
+      sw.addEventListener("change", () => {
+        const others = (prefs.quiet_accounts || []).filter((q) => q.toLowerCase() !== a.email.toLowerCase());
+        savePref("quiet_accounts", sw.checked ? others : [...others, a.email.toLowerCase()]);
+      });
+      row.append(sw);
+      box.append(row);
+    }
+  }
+  $("dnd-start").value = prefs.dnd_start || "22:00";
+  $("dnd-end").value = prefs.dnd_end || "07:00";
+  $("dnd-hours").classList.toggle("hidden", !prefs.dnd_enabled);
+}
+$("dnd-start").addEventListener("change", () => savePref("dnd_start", $("dnd-start").value || "22:00"));
+$("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").value || "07:00"));
+
+// ---------- About, What's New and the first-run welcome ----------
+
+const RELEASE_NOTES = [
+  ["0.17.0", ["Move to Junk and Not Junk (Shift+J), and Unsubscribe for mailing lists, one click where the sender supports it",
+    "Mute a conversation: no notifications for its new replies",
+    "Notifications per account, and do-not-disturb hours",
+    "Templates, and quick replies under a message",
+    "Hover buttons on each message (read, flag, archive, delete), and swipe right to archive or left to delete",
+    "A welcome guide, help with app-specific passwords, this What's New and an About page",
+    "Smoother with very large mailboxes"]],
+  ["0.16.0", ["A signature for each account and alias", "Print, Save as PDF and Save as .eml",
+    "Screen reader labels and full keyboard navigation (F6, Shift+F10)", "Uses far less memory while in the tray"]],
+  ["0.15.0", ["Outlook.com and Hotmail accounts, with Microsoft sign-in"]],
+  ["0.14.0", ["Several accounts (iCloud, Gmail, Yahoo, Fastmail, any IMAP) and All Inboxes"]],
+  ["0.13.0", ["Works offline with saved mail", "Address suggestions from iCloud Contacts"]],
+];
+
+let appVersion = "";
+async function loadAppInfo() {
+  try {
+    const info = await rawInvoke("app_info");
+    appVersion = info.version;
+    $("about-version").textContent = `Version ${info.version}${info.webview ? ` · WebView2 ${info.webview}` : ""}`;
+  } catch {}
+}
+
+function showWhatsNew() {
+  const body = $("whats-new-body");
+  body.replaceChildren();
+  for (const [v, notes] of RELEASE_NOTES) {
+    body.append(el("h4", null, `Version ${v}`));
+    const ul = el("ul");
+    for (const n of notes) ul.append(el("li", null, n));
+    body.append(ul);
+  }
+  rememberFocus();
+  $("whats-new").classList.remove("hidden");
+  $("whats-new").querySelector(".modal-close").focus();
+}
+function closeWhatsNew() { $("whats-new").classList.add("hidden"); restoreFocus(); }
+$("whats-new").addEventListener("click", (ev) => { if (ev.target.id === "whats-new" || ev.target.closest(".modal-close")) closeWhatsNew(); });
+$("whats-new").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); closeWhatsNew(); } });
+$("btn-whats-new").addEventListener("click", () => { closeSettings(); showWhatsNew(); });
+document.addEventListener("click", (ev) => { const b = ev.target.closest("[data-open]"); if (b) openExternal(b.dataset.open); });
+
+/** After sign-in: a one-time welcome for new users, or What's New after an update. */
+async function greetAfterSignIn() {
+  await loadAppInfo();
+  const seen = localStorage.getItem("halcyon.lastVersion");
+  if (!localStorage.getItem("halcyon.welcomed")) {
+    localStorage.setItem("halcyon.welcomed", "1");
+    rememberFocus();
+    $("welcome").classList.remove("hidden");
+    $("welcome-ok").focus();
+  } else if (appVersion && seen && seen !== appVersion && RELEASE_NOTES.some(([v]) => v === appVersion)) {
+    showWhatsNew();
+  }
+  if (appVersion) localStorage.setItem("halcyon.lastVersion", appVersion);
+}
+const closeWelcome = () => { $("welcome").classList.add("hidden"); restoreFocus(); };
+$("welcome-ok").addEventListener("click", closeWelcome);
+$("welcome").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); closeWelcome(); } });

@@ -155,7 +155,8 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .body-frame { flex: 1; border: 0; width: 100%; background: #fff; }
 
 /* Sign-in */
-.signin { height: 100vh; display: grid; place-items: center; background: var(--sidebar); }
+.signin { height: 100vh; display: grid; place-items: center; background: var(--sidebar); overflow-y: auto; padding: 24px 0; box-sizing: border-box; }
+.signin > .signin-card { margin: auto 0; }
 .signin-card {
   width: 400px; background: var(--bg); border-radius: 18px; box-shadow: var(--shadow);
   padding: 32px; display: flex; flex-direction: column; gap: 12px; user-select: text;
@@ -536,3 +537,36 @@ small.block { display: block; font-size: 12px; margin-top: 2px; line-height: 1.4
   .print-head dt { color: #555; font-weight: 600; }
   .print-head dd { margin: 0; word-break: break-word; }
 }
+
+/* ---------- 1.0: row actions, swipe, quick replies, about, welcome ---------- */
+.row-actions { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: none; gap: 2px; padding: 2px; border-radius: 8px; background: var(--bg); box-shadow: 0 1px 4px rgba(0,0,0,.12); }
+.row:hover .row-actions { display: flex; }
+.list.multi-drag .row-actions, body.dragging .row-actions, .row.swiping .row-actions { display: none !important; }
+.row-act { width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; padding: 0; }
+.row-act svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.row-act:hover { background: var(--row-hover); color: var(--text); }
+.row-act.danger:hover { color: var(--danger); }
+.row.swiping { transition: none; z-index: 1; background: var(--bg); }
+.row.swipe-right { box-shadow: inset 4px 0 0 #34c759; }
+.row.swipe-left { box-shadow: inset -4px 0 0 var(--danger); }
+.row .muted-icon { font-size: 11px; flex: none; opacity: .7; }
+.quick-replies { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px 24px 18px; border-top: 1px solid var(--border); }
+.chip-btn { border: 1px solid var(--border); background: var(--bg); color: var(--accent); border-radius: 14px; padding: 4px 12px; font: inherit; font-size: 12.5px; cursor: pointer; }
+.chip-btn:hover { background: var(--accent-soft); }
+.about { text-align: center; padding: 18px 10px; }
+.about-icon { width: 72px; height: 72px; border-radius: 16px; }
+.about h3 { margin: 10px 0 2px; }
+.about-links { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 16px 0; }
+.welcome-card, .whats-new-card { width: min(480px, 92vw); text-align: left; }
+.welcome-card { text-align: center; }
+.welcome-tips { text-align: left; padding-left: 18px; margin: 12px 0 18px; font-size: 13px; line-height: 1.5; }
+.welcome-tips li { margin-bottom: 8px; }
+.whats-new-body { max-height: 60vh; overflow-y: auto; font-size: 13px; }
+.whats-new-body h4 { margin: 14px 0 4px; font-size: 13px; }
+.whats-new-body ul { margin: 0; padding-left: 18px; line-height: 1.5; }
+.ask-card input { width: 100%; box-sizing: border-box; margin: 6px 0 16px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+.si-guide { margin: 4px 0 12px; font-size: 13px; text-align: left; }
+.si-guide summary { cursor: pointer; color: var(--accent); }
+.si-guide ol { padding-left: 18px; margin: 8px 0; line-height: 1.5; }
+.si-guide code { font-size: 12px; }
+#dnd-hours input[type=time] { padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }

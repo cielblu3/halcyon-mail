@@ -51,11 +51,17 @@ struct Prefs {
     offline_cache: bool,
     /// Close the window's WebView2 (most of the app's memory) a minute after it goes to the tray.
     free_memory_in_tray: bool,
+    /// Accounts (lowercase addresses) whose new mail doesn't notify.
+    quiet_accounts: Vec<String>,
+    /// Do not disturb: no notifications between these local times ("22:00" to "07:00").
+    dnd_enabled: bool,
+    dnd_start: String,
+    dnd_end: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, free_memory_in_tray: true }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, free_memory_in_tray: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into() }
     }
 }
 
@@ -199,6 +205,128 @@ fn hide_to_tray(window: &tauri::Window) {
     });
 }
 
+// ---------- muted conversations ----------
+
+/// Message-IDs of muted conversations, kept in muted.json (owned by Rust, so the window's
+/// copy of the preferences can't overwrite it).
+fn load_muted(app: &AppHandle) -> Vec<String> {
+    config_file(app, "muted.json").ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_muted(app: &AppHandle, ids: &[String]) -> CmdResult<()> {
+    // Keep the newest 3000 ids.
+    let start = ids.len().saturating_sub(3000);
+    std::fs::write(config_file(app, "muted.json")?, serde_json::to_vec(&ids[start..]).map_err(err)?).map_err(err)
+}
+
+fn norm_id(id: &str) -> String {
+    id.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase()
+}
+
+/// New messages that belong to a muted conversation. Their own ids are added, so later replies match too.
+fn muted_matches(app: &AppHandle, msgs: &[mail_core::MessageSummary]) -> Vec<u32> {
+    let mut ids = load_muted(app);
+    if ids.is_empty() {
+        return vec![];
+    }
+    let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
+    let mut hits = vec![];
+    for m in msgs {
+        let linked = m.in_reply_to.iter().chain(m.references.iter()).map(|r| norm_id(r)).any(|r| set.contains(&r));
+        if linked || set.contains(&norm_id(&m.message_id)) {
+            hits.push(m.uid);
+            if !m.message_id.is_empty() {
+                ids.push(norm_id(&m.message_id));
+            }
+        }
+    }
+    if !hits.is_empty() {
+        let _ = save_muted(app, &ids);
+    }
+    hits
+}
+
+#[tauri::command]
+fn muted_ids(app: AppHandle) -> Vec<String> {
+    load_muted(&app)
+}
+
+/// Mutes (or unmutes) a conversation, given all the Message-IDs it contains.
+#[tauri::command]
+fn set_muted(app: AppHandle, ids: Vec<String>, muted: bool) -> CmdResult<Vec<String>> {
+    let mut list = load_muted(&app);
+    let these: Vec<String> = ids.iter().map(|i| norm_id(i)).filter(|i| !i.is_empty()).collect();
+    if muted {
+        for i in these {
+            if !list.contains(&i) {
+                list.push(i);
+            }
+        }
+    } else {
+        list.retain(|i| !these.contains(i));
+    }
+    save_muted(&app, &list)?;
+    Ok(list)
+}
+
+// ---------- do not disturb ----------
+
+/// Minutes since local midnight.
+#[cfg(windows)]
+fn local_minutes() -> u32 {
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    t.wHour as u32 * 60 + t.wMinute as u32
+}
+
+#[cfg(not(windows))]
+fn local_minutes() -> u32 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    ((secs / 60) % 1440) as u32
+}
+
+fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Whether `now` falls in the quiet hours; the range may wrap past midnight (22:00 to 07:00).
+fn in_quiet_hours(start: &str, end: &str, now: u32) -> bool {
+    let (Some(a), Some(b)) = (parse_hhmm(start), parse_hhmm(end)) else { return false };
+    if a == b {
+        return false;
+    }
+    if a < b { now >= a && now < b } else { now >= a || now < b }
+}
+
+// ---------- unsubscribe, about ----------
+
+/// One-click unsubscribe (RFC 8058): an https POST, sent from the app with no cookies.
+#[tauri::command]
+async fn unsubscribe_one_click(url: String) -> CmdResult<()> {
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        return Err("Only secure (https) unsubscribe links are used".into());
+    }
+    mail_core::carddav::one_click_unsubscribe(&url).await.map_err(err)
+}
+
+#[derive(Serialize)]
+struct AppInfo {
+    name: String,
+    version: String,
+    webview: String,
+}
+
+#[tauri::command]
+fn app_info(app: AppHandle) -> AppInfo {
+    AppInfo {
+        name: app.package_info().name.clone(),
+        version: app.package_info().version.to_string(),
+        webview: tauri::webview_version().unwrap_or_default(),
+    }
+}
+
 /// The window tells us when it holds unsaved work (an open message being written).
 #[tauri::command]
 fn set_ui_busy(state: State<'_, AppState>, busy: bool) {
@@ -268,6 +396,17 @@ async fn on_new_mail(handle: AppHandle, account: String, msgs: Vec<mail_core::Me
     }
     if vip_only {
         msgs.retain(|m| automation::is_vip(&vips, m));
+    }
+    // Muted conversations stay quiet (and replies to them are muted too).
+    let muted = muted_matches(&handle, &msgs);
+    msgs.retain(|m| !muted.contains(&m.uid));
+    let (quiet_account, dnd) = {
+        let state = handle.state::<AppState>();
+        let p = state.prefs.lock().unwrap();
+        (p.quiet_accounts.iter().any(|a| a.eq_ignore_ascii_case(&account)), p.dnd_enabled && in_quiet_hours(&p.dnd_start, &p.dnd_end, local_minutes()))
+    };
+    if quiet_account || dnd {
+        msgs.clear();
     }
     let _ = handle.emit("inbox-changed", account.clone());
     if msgs.is_empty() {
@@ -1198,6 +1337,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             restore_session,
+            muted_ids,
+            set_muted,
+            unsubscribe_one_click,
+            app_info,
             save_eml,
             save_pdf,
             set_ui_busy,
@@ -1260,4 +1403,20 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_wrap_midnight() {
+        assert!(in_quiet_hours("22:00", "07:00", 23 * 60));
+        assert!(in_quiet_hours("22:00", "07:00", 6 * 60 + 59));
+        assert!(!in_quiet_hours("22:00", "07:00", 7 * 60));
+        assert!(in_quiet_hours("12:30", "13:30", 13 * 60));
+        assert!(!in_quiet_hours("12:30", "13:30", 14 * 60));
+        assert!(!in_quiet_hours("bad", "07:00", 0));
+        assert_eq!(norm_id(" <AbC@x> "), "abc@x");
+    }
 }

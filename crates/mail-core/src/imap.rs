@@ -181,7 +181,27 @@ fn detail_from_raw(folder: &str, uid: u32, raw: &[u8]) -> Result<MessageDetail> 
             .as_text_list()
             .map(|l| l.iter().map(|r| format!("<{r}>")).collect())
             .unwrap_or_default(),
+        unsubscribe: parse_unsubscribe(m.header_raw("List-Unsubscribe"), m.header_raw("List-Unsubscribe-Post")),
     })
+}
+
+/// Reads List-Unsubscribe: "<https://...>, <mailto:...>" (angle brackets, comma separated).
+pub fn parse_unsubscribe(list: Option<&str>, post: Option<&str>) -> Option<crate::model::Unsubscribe> {
+    let list = list?;
+    let mut out = crate::model::Unsubscribe::default();
+    for part in list.split('<').skip(1) {
+        let Some(end) = part.find('>') else { continue };
+        let url: String = part[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("https://") && out.http.is_none() {
+            out.http = Some(url);
+        } else if lower.starts_with("mailto:") && out.mailto.is_none() {
+            out.mailto = Some(url);
+        }
+    }
+    out.one_click = out.http.is_some()
+        && post.is_some_and(|p| p.to_ascii_lowercase().replace(char::is_whitespace, "").contains("list-unsubscribe=one-click"));
+    (out.http.is_some() || out.mailto.is_some()).then_some(out)
 }
 
 fn tracing_drop(e: &anyhow::Error) {
@@ -769,6 +789,7 @@ mod tests {
 #[cfg(test)]
 mod html_tests {
     use mail_parser::MessageParser;
+    use super::{detail_from_raw, parse_unsubscribe};
 
     #[test]
     fn html_only_mail_is_treated_as_html() {
@@ -801,6 +822,20 @@ mod html_tests {
     #[test]
     fn quotes_search_text() {
         assert_eq!(super::imap_quote(" a\"b\\c\r\n "), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn reads_list_unsubscribe() {
+        let u = parse_unsubscribe(Some(" <mailto:leave@news.example?subject=unsubscribe>,\r\n <https://news.example/u?id=1>"), Some("List-Unsubscribe=One-Click")).unwrap();
+        assert_eq!(u.http.as_deref(), Some("https://news.example/u?id=1"));
+        assert_eq!(u.mailto.as_deref(), Some("mailto:leave@news.example?subject=unsubscribe"));
+        assert!(u.one_click);
+        let m = parse_unsubscribe(Some("<http://insecure.example/u>, <mailto:x@y.example>"), None).unwrap();
+        assert_eq!((m.http, m.one_click), (None, false));
+        assert!(parse_unsubscribe(None, None).is_none());
+        let raw = b"From: News <news@example.org>\r\nTo: me@icloud.com\r\nSubject: Hi\r\nList-Unsubscribe: <https://example.org/u/1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nHello";
+        let d = detail_from_raw("INBOX", 1, raw).unwrap();
+        assert_eq!(d.unsubscribe.map(|u| (u.http, u.one_click)), Some((Some("https://example.org/u/1".into()), true)));
     }
 
     #[test]

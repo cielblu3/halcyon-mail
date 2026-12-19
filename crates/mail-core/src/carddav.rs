@@ -146,6 +146,15 @@ pub(crate) async fn http(method: &str, url: &str, headers: &str, body: &str) -> 
     Ok(Response { status, location, body: String::from_utf8_lossy(&body_bytes).to_string() })
 }
 
+/// One-click unsubscribe (RFC 8058): POST "List-Unsubscribe=One-Click" to the list's https link.
+pub async fn one_click_unsubscribe(url: &str) -> Result<()> {
+    let r = http("POST", url, "Content-Type: application/x-www-form-urlencoded\r\n", "List-Unsubscribe=One-Click").await?;
+    match r.status {
+        200..=399 => Ok(()),
+        s => bail!("The sender's unsubscribe page answered HTTP {s}. Try opening the link instead."),
+    }
+}
+
 /// Sends a request, following up to 3 redirects.
 async fn dav(method: &str, url: &str, depth: &str, body: &str, auth: &str) -> Result<(String, String)> {
     let mut url = url.to_string();

@@ -58,6 +58,20 @@ pub struct MessageDetail {
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub references: Vec<String>,
+    /// How to leave the mailing list this message came from (List-Unsubscribe), if it says.
+    #[serde(default)]
+    pub unsubscribe: Option<Unsubscribe>,
+}
+
+/// List-Unsubscribe (RFC 2369) and one-click unsubscribe (RFC 8058).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Unsubscribe {
+    /// An https:// link: opened in the browser, or POSTed to when `one_click` is set.
+    pub http: Option<String>,
+    /// A mailto: address (with optional ?subject=...).
+    pub mailto: Option<String>,
+    /// The sender supports one-click unsubscribe (List-Unsubscribe-Post: List-Unsubscribe=One-Click).
+    pub one_click: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
