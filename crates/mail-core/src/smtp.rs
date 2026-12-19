@@ -135,7 +135,7 @@ mod tests {
             from_name: None,
             from_email: None,
             html: None,
-            draft_id: None, attachments: vec![],
+            draft_id: None, attachments: vec![], follow_up_days: None,
         };
         let raw = String::from_utf8(build(&acct, &msg).unwrap().formatted()).unwrap();
         assert!(raw.contains("From: Me <me@icloud.com>"));
@@ -149,7 +149,7 @@ mod tests {
         let msg = OutgoingMessage {
             to: vec!["a@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(),
             in_reply_to: None, references: vec![], from_name: Some("Shop".into()), from_email: Some("alias@icloud.com".into()),
-            html: None, draft_id: None, attachments: vec![],
+            html: None, draft_id: None, attachments: vec![], follow_up_days: None,
         };
         let raw = String::from_utf8(build(&acct, &msg).unwrap().formatted()).unwrap();
         assert!(raw.contains("From: Shop <alias@icloud.com>"), "{raw}");
@@ -161,7 +161,7 @@ mod tests {
         let msg = OutgoingMessage {
             to: vec!["a@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "Hello".into(),
             in_reply_to: None, references: vec![], from_name: None, from_email: None,
-            html: Some("<p><b>Hello</b></p>".into()), draft_id: None, attachments: vec![],
+            html: Some("<p><b>Hello</b></p>".into()), draft_id: None, attachments: vec![], follow_up_days: None,
         };
         let raw = String::from_utf8(build(&acct, &msg).unwrap().formatted()).unwrap();
         assert!(raw.contains("multipart/alternative"));
@@ -174,7 +174,7 @@ mod tests {
         let msg = OutgoingMessage {
             to: vec![], cc: vec![], bcc: vec![], subject: "".into(), body: "idea".into(),
             in_reply_to: None, references: vec![], from_name: None, from_email: None,
-            html: None, draft_id: Some("<draft-1@halcyon>".into()), attachments: vec![],
+            html: None, draft_id: Some("<draft-1@halcyon>".into()), attachments: vec![], follow_up_days: None,
         };
         let raw = String::from_utf8(build_draft(&acct, &msg).unwrap().formatted()).unwrap();
         assert!(raw.contains("Message-ID: <draft-1@halcyon>"), "{raw}");
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn rejects_empty_recipients() {
         let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
-        let msg = OutgoingMessage { to: vec!["  ".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(), in_reply_to: None, references: vec![], from_name: None, from_email: None, html: None, draft_id: None, attachments: vec![] };
+        let msg = OutgoingMessage { to: vec!["  ".into()], cc: vec![], bcc: vec![], subject: "s".into(), body: "b".into(), in_reply_to: None, references: vec![], from_name: None, from_email: None, html: None, draft_id: None, attachments: vec![], follow_up_days: None };
         assert!(build(&acct, &msg).is_err());
     }
 

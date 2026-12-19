@@ -11,7 +11,7 @@ const SHIFT = 2 ** 32;
 const ACCOUNT_CMDS = new Set(["list_folders", "list_messages", "get_message", "set_seen", "delete_message", "set_flags",
   "search_messages", "related_messages", "attachment_data", "save_attachments", "open_attachment", "recent_headers",
   "delete_messages", "move_messages", "empty_trash", "queue_send", "save_draft", "delete_draft", "prefetch", "run_rules",
-  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "create_folder", "rename_folder", "delete_folder", "clear_offline_cache",
+  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "create_folder", "rename_folder", "delete_folder", "offline_search", "clear_offline_cache",
   "contacts", "refresh_contacts", "sign_out", "save_eml"]);
 
 const acctIndex = (email) => state.accounts.findIndex((a) => a.email.toLowerCase() === (email || "").toLowerCase());
@@ -33,11 +33,11 @@ async function invoke(cmd, args = {}) {
   args = { ...args };
   if (args.folder === ALL) {
     args.folder = "INBOX";
-    if (cmd === "list_messages" || cmd === "search_messages") {
+    if (cmd === "list_messages" || cmd === "search_messages" || cmd === "offline_search") {
       // Ask every account and merge.
       const parts = await Promise.all(state.accounts.map((a) =>
         rawInvoke(cmd, { ...args, account: a.email }).then((r) => [a.email, r]).catch(() => [a.email, null])));
-      if (cmd === "search_messages") return parts.flatMap(([e, r]) => (r ? tagAll(e, r) : []));
+      if (cmd !== "list_messages") return parts.flatMap(([e, r]) => (r ? tagAll(e, r) : []));
       const messages = parts.flatMap(([e, r]) => (r ? tagAll(e, r.messages) : []));
       messages.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
       return { folder: ALL, total: messages.length, page: 0, page_size: messages.length, messages };
@@ -88,7 +88,7 @@ const state = {
   rowOf: new Map(),   // any member uid -> its row
   search: { query: "", results: null, busy: false, seq: 0, label: "" },
   view: null,         // "vip" or "scheduled" when a smart mailbox is shown
-  schedule: { sends: [], snoozes: [] },
+  schedule: { sends: [], snoozes: [], followups: [] },
   current: null,      // MessageDetail shown in the reader
   loadingMore: false,
 };
@@ -117,6 +117,10 @@ const DEFAULT_SETTINGS = {
   markRead: "open",
   loadRemoteImages: false,
   fontSize: "14",
+  accent: "default",
+  density: "regular",
+  taskbarBadge: true,
+  pinned: [],
 };
 
 let settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem("halcyon.settings") || localStorage.getItem("cirrus.settings") || "{}") };
@@ -134,6 +138,7 @@ function applySettings() {
   // Keep the native Windows title bar in the same light/dark theme as the app.
   const dark = settings.theme === "dark" || (settings.theme === "system" && darkQuery.matches);
   invoke("set_titlebar_theme", { dark }).catch(() => {});
+  if (typeof applyLook === "function") applyLook();
 }
 darkQuery.addEventListener("change", applySettings);
 
@@ -154,6 +159,7 @@ async function savePref(key, value) {
 }
 
 const ICONS = {
+  outbox: '<path d="M3 13l3-8h4M14 5h4l3 8v6H3v-6h5l1 3h6l1-3h5M12 3v9M8.5 6.5 12 3l3.5 3.5"/>',
   inbox: '<path d="M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5"/>',
   drafts: '<path d="M4 20h4l10.5-10.5-4-4L4 16v4z"/>',
   sent: '<path d="M21 3 3 11l7 3 3 7z M10 14l11-11"/>',
@@ -314,6 +320,7 @@ async function enterApp(saved) {
   for (const a of state.accounts) if (a.email !== state.acct) refreshOtherInbox(a.email);
   openPendingMessage(); // the window was opened by clicking a notification
   greetAfterSignIn();
+  runPendingAction(); // started from the taskbar jump list (New Message…)
 }
 
 // ---------- folders ----------
@@ -405,7 +412,10 @@ function renderAccountFolders(nav) {
     nav.append(item);
     if (f.role === "inbox") {
       if ((prefs.vips || []).length) nav.append(smartItem("vip", "VIPs", showVips));
-      if (state.schedule.sends.length) nav.append(smartItem("scheduled", "Scheduled", showScheduled, state.schedule.sends.length));
+      const outbox = state.schedule.sends.filter((x) => x.outbox).length;
+      if (outbox) nav.append(smartItem("outbox", "Outbox", showOutbox, outbox));
+      const later = state.schedule.sends.length - outbox, follow = (state.schedule.followups || []).length;
+      if (later || follow) nav.append(smartItem("scheduled", "Scheduled", showScheduled, later + (state.schedule.followups || []).filter((f) => f.due).length || undefined));
     }
   }
 }
@@ -582,6 +592,7 @@ function reportUnread() {
   const p = state.pages.get("INBOX");
   const count = p ? p.messages.filter((m) => !m.seen).length : 0;
   invoke("set_unread_count", { count }).catch(() => {});
+  updateTaskbarBadge();
 }
 
 function showPushStatus(status) {
@@ -705,8 +716,8 @@ function computeRows() {
   } else {
     for (const m of msgs) { const row = { uid: m.uid, members: [m] }; rows.push(row); state.rowOf.set(m.uid, row); }
   }
-  state.rows = rows;
-  return rows;
+  state.rows = pinFirst(rows);
+  return state.rows;
 }
 
 function rowSenders(row) {
@@ -838,6 +849,7 @@ function buildRow(r) {
     bottom.append(el("span", "subject", latest.subject));
     if (r.members.some((m) => m.flagged)) bottom.append(el("span", "flag", "⚑"));
     if (isMutedRow(r)) { const mu = el("span", "muted-icon", "🔕"); mu.title = "Muted conversation"; bottom.append(mu); }
+    if (isPinnedRow(r)) { row.classList.add("pinned"); const pin = el("span", "pin-icon"); pin.title = "Pinned"; pin.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON_PIN}</svg>`; top.prepend(pin); }
     row.append(top, bottom);
     return row;
   }
@@ -1649,6 +1661,9 @@ $("list").addEventListener("contextmenu", (ev) => {
     ...(state.folder === ALL ? [] : [folderRole(state.folder) === "junk"
       ? { label: "Not Junk", icon: ICON_JUNK, action: () => notJunk(uids) }
       : { label: "Move to Junk", icon: ICON_JUNK, action: () => moveToJunk(uids) }]),
+    ...(state.multi.size <= 1 ? [isPinnedRow(state.rowOf.get(uid))
+      ? { label: "Unpin", icon: ICON_PIN, action: () => setRowPinned(state.rowOf.get(uid), false) }
+      : { label: "Pin to Top", icon: ICON_PIN, action: () => setRowPinned(state.rowOf.get(uid), true) }] : []),
     ...(state.multi.size <= 1 ? [isMutedRow(state.rowOf.get(uid))
       ? { label: "Unmute Conversation", icon: ICON_BELL, action: () => setRowMuted(state.rowOf.get(uid), false) }
       : { label: "Mute Conversation", icon: ICON_MUTE, action: () => setRowMuted(state.rowOf.get(uid), true) }] : []),
@@ -1949,6 +1964,7 @@ function openCompose(opts) {
   }
   clearInterval(autosaveTimer);
   autosaveTimer = setInterval(() => { if (composeCtx.dirty) saveDraft(true); }, 20_000);
+  updateFollowUpButton();
 }
 
 function placeCaretAtStart(elm) {
@@ -1977,6 +1993,7 @@ function collectMessage() {
     from_name: settings.fromName || null,
     from_email: $("c-from").value || settings.fromEmail || null,
     draft_id: composeCtx.draftId,
+    follow_up_days: composeCtx.followUp || null,
     attachments: (composeCtx.attachments || []).filter((a) => a.data).map(({ filename, content_type, data }) => ({ filename, content_type, data })),
   };
 }
@@ -2171,6 +2188,10 @@ window.__TAURI__.event.listen("send-finished", (ev) => {
   const snap = pendingSends.get(r.id);
   pendingSends.delete(r.id);
   hideActionToast();
+  if (r.outbox) {
+    toast("You're offline. The message is in the Outbox and goes out as soon as you're back online.", 6000);
+    return;
+  }
   if (r.error) {
     toast("Message not sent: " + r.error, 7000);
     if (snap) { openCompose(snap); composeCtx.dirty = true; }
@@ -2222,6 +2243,7 @@ document.addEventListener("keydown", (ev) => {
   }
   if (!$("confirm").classList.contains("hidden") || ["welcome", "whats-new", "ask-text"].some((id) => !$(id).classList.contains("hidden"))) return;
   if (ev.key === "Escape" && document.querySelector(".ctx-menu")) { closeMenus(); return; }
+  if (ev.ctrlKey && (ev.key === "k" || ev.key === "K") && !$("app").classList.contains("hidden")) { ev.preventDefault(); openPalette(); return; }
   if ($("app").classList.contains("hidden") || ev.target.matches("input, textarea")) return;
   if (ev.ctrlKey && (ev.key === "a" || ev.key === "A")) { selectAll(); ev.preventDefault(); return; }
   if (ev.ctrlKey && (ev.key === "p" || ev.key === "P")) { ev.preventDefault(); printMessage(); return; }
@@ -2332,7 +2354,8 @@ for (const tab of document.querySelectorAll(".settings .tab")) {
 }
 
 applySettings();
-loadPrefs().then(boot);
+// Start once every script (app.js, extras.js…) has loaded.
+window.addEventListener("DOMContentLoaded", () => loadPrefs().then(boot));
 
 
 // ---------- search ----------
@@ -2364,13 +2387,26 @@ function runSearch() {
   renderList();
   const seq = ++state.search.seq;
   const folder = state.folder;
+  const merge = (found) => {
+    const byUid = new Map((state.search.results || []).map((m) => [m.uid, m]));
+    for (const m of found || []) if (!byUid.has(m.uid)) byUid.set(m.uid, m);
+    state.search.results = [...byUid.values()];
+  };
+  // Saved mail on this PC (message text included) answers at once, also offline.
+  invoke("offline_search", { folder, query: q }).then((found) => {
+    if (seq !== state.search.seq || folder !== state.folder || !found?.length) return;
+    merge(found);
+    renderList();
+  }).catch(() => {});
+  if (state.offline) {
+    setTimeout(() => { if (seq === state.search.seq) { state.search.busy = false; renderList(); } }, 200);
+    return;
+  }
   searchTimer = setTimeout(async () => {
     try {
       const found = await invoke("search_messages", { folder, query: q });
       if (seq !== state.search.seq || folder !== state.folder) return;
-      const byUid = new Map(local.map((m) => [m.uid, m]));
-      for (const m of found) if (!byUid.has(m.uid)) byUid.set(m.uid, m);
-      state.search.results = [...byUid.values()];
+      merge(found);
     } catch (e) {
       if (seq === state.search.seq) toast("Search: " + String(e));
     }
@@ -2923,11 +2959,11 @@ async function unsnoozeUids(uids) {
 async function loadSchedule() {
   try {
     const s = await invoke("get_schedule");
-    state.schedule = { sends: Array.isArray(s?.sends) ? s.sends : [], snoozes: Array.isArray(s?.snoozes) ? s.snoozes : [] };
+    state.schedule = { sends: Array.isArray(s?.sends) ? s.sends : [], snoozes: Array.isArray(s?.snoozes) ? s.snoozes : [], followups: Array.isArray(s?.followups) ? s.followups : [] };
   } catch { /* not signed in yet */ }
   renderFolders();
   if (folderRole(state.folder) === "snoozed") renderList();
-  if (state.view === "scheduled") renderScheduled();
+  if (state.view === "scheduled" || state.view === "outbox") renderScheduled();
 }
 window.__TAURI__.event.listen("schedule-changed", () => loadSchedule());
 
@@ -2979,36 +3015,61 @@ function reopenScheduled(m) {
   composeCtx.dirty = true;
 }
 
-function showScheduled() {
-  state.view = "scheduled";
+function showScheduled(view = "scheduled") {
+  state.view = view;
   state.selected = null;
   state.multi.clear();
   markSelectedRow();
   renderFolders();
   renderScheduled();
 }
+function showOutbox() { showScheduled("outbox"); }
 
 function renderScheduled() {
+  const outboxView = state.view === "outbox";
   const box = el("div", "sched");
-  box.append(el("div", "sched-title", "Scheduled to send"));
-  const sends = state.schedule.sends.slice().sort((a, b) => a.at - b.at);
-  if (!sends.length) box.append(el("div", "muted", "Nothing is scheduled."));
+  const btnIn = (actions) => (label, cls, fn) => { const b = el("button", "bulk-btn " + cls, label); b.type = "button"; b.addEventListener("click", fn); actions.append(b); };
+  box.append(el("div", "sched-title", outboxView ? "Outbox" : "Scheduled to send"));
+  const sends = state.schedule.sends.filter((x) => !!x.outbox === outboxView).sort((a, b) => a.at - b.at);
+  if (!sends.length) box.append(el("div", "muted", outboxView ? "The Outbox is empty." : "Nothing is scheduled."));
   for (const x of sends) {
     const card = el("div", "sched-card");
     const meta = el("div", "sched-meta");
-    meta.append(el("div", "subject", x.subject || "(no subject)"), el("div", "muted small", `To ${x.to || "(no recipients)"}`), el("div", "sched-when", fmtWhen(new Date(x.at * 1000))));
+    meta.append(el("div", "subject", x.subject || "(no subject)"), el("div", "muted small", `To ${x.to || "(no recipients)"}`),
+      el("div", "sched-when", outboxView ? "Waiting for a connection" : fmtWhen(new Date(x.at * 1000))));
     const actions = el("div", "sched-actions");
-    const btn = (label, cls, fn) => { const b = el("button", "bulk-btn " + cls, label); b.type = "button"; b.addEventListener("click", fn); actions.append(b); };
-    btn("Send Now", "", () => invoke("send_scheduled_now", { id: x.id }).then(() => toast("Sending…")).catch((e) => toast(String(e))));
+    const btn = btnIn(actions);
+    btn(outboxView ? "Try Now" : "Send Now", "", () => invoke("send_scheduled_now", { id: x.id }).then(() => toast("Sending…")).catch((e) => toast(String(e))));
     btn("Edit", "", async () => { const m = await invoke("cancel_scheduled", { id: x.id }); if (m) reopenScheduled(m); });
     btn("Cancel", "danger", async () => {
-      if (!(await askConfirm("Cancel this scheduled message?", "It won't be sent, and it won't be kept as a draft.", "Cancel Message"))) return;
+      if (!(await askConfirm(outboxView ? "Remove this message from the Outbox?" : "Cancel this scheduled message?", "It won't be sent, and it won't be kept as a draft.", "Cancel Message"))) return;
       await invoke("cancel_scheduled", { id: x.id });
     });
     card.append(meta, actions);
     box.append(card);
   }
-  box.append(el("div", "muted small", "Halcyon Mail sends these at the set time while it's running (also in the tray)."));
+  if (outboxView) {
+    box.append(el("div", "muted small", "Messages written while offline wait here and go out by themselves once you're back online."));
+  } else {
+    box.append(el("div", "muted small", "Halcyon Mail sends these at the set time while it's running (also in the tray)."));
+    const follow = (state.schedule.followups || []).slice().sort((a, b) => (b.due - a.due) || a.at - b.at);
+    if (follow.length) {
+      box.append(el("div", "sched-title follow-title", "Waiting for a reply"));
+      for (const f of follow) {
+        const card = el("div", "sched-card" + (f.due ? " due" : ""));
+        const meta = el("div", "sched-meta");
+        meta.append(el("div", "subject", f.subject || "(no subject)"), el("div", "muted small", `To ${f.to}`),
+          el("div", "sched-when", f.due ? "No reply yet" : "Reminds you " + fmtWhen(new Date(f.at * 1000)) + " if nobody answers"));
+        const actions = el("div", "sched-actions");
+        const btn = btnIn(actions);
+        if (f.due) btn("Follow Up", "", () => openCompose({ to: f.to, account: f.account || undefined, subject: /^re:/i.test(f.subject) ? f.subject : "Re: " + f.subject, inReplyTo: f.message_id, references: [f.message_id] }));
+        btn(f.due ? "Dismiss" : "Cancel", "danger", () => invoke("dismiss_follow_up", { messageId: f.message_id }).catch((e) => toast(String(e))));
+        card.append(meta, actions);
+        box.append(card);
+      }
+      box.append(el("div", "muted small", "Replies are looked for in your Inbox. When one arrives, the reminder goes away by itself."));
+    }
+  }
   $("reader").replaceChildren(box);
 }
 
@@ -3990,6 +4051,13 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.19.0", ["Pin important mail to the top (right-click › Pin to Top)",
+    "Command palette: press Ctrl+K and type what you want, like “move to Receipts”",
+    "Follow-up reminders: the bell next to Send reminds you if nobody replies",
+    "Outbox: mail you send while offline goes out by itself when you're back",
+    "Search finds saved mail instantly, message text included, even offline",
+    "Accent colors and a compact or roomy message list (Settings › General)",
+    "Unread count on the taskbar icon, and New Message in its right-click menu"]],
   ["0.18.0", ["Create, rename and delete your own folders: use + next to Mailboxes, or right-click a folder",
     "Folders inside folders are shown as a tree",
     "The buttons that appeared over a message when you pointed at it are gone"]],

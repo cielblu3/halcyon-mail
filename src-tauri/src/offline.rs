@@ -240,3 +240,68 @@ pub async fn refresh_contacts(app: AppHandle, state: State<'_, AppState>, accoun
     let c = client_for(&state, account.as_deref()).await?;
     download_contacts(&app, &c.account().email).await
 }
+
+// ---------- instant search in saved mail ----------
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => { in_tag = false; out.push(' '); }
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every word of the query appears in the text (case ignored).
+pub fn matches_all(words: &[String], text: &str) -> bool {
+    let t = text.to_lowercase();
+    words.iter().all(|w| t.contains(w.as_str()))
+}
+
+/// Searches the saved copy of a mailbox: sender, recipients, subject and the text of messages
+/// already downloaded. Works without a connection and answers at once.
+#[tauri::command]
+pub async fn offline_search(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, query: String) -> CmdResult<Vec<mail_core::MessageSummary>> {
+    let c = client_for(&state, account.as_deref()).await?;
+    let email = c.account().email.clone();
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() { return Ok(vec![]); }
+    let Some(dir) = dir_for(&app, &email).await else { return Ok(vec![]) };
+    let Some(page) = load_list(&app, &email, &folder).await else { return Ok(vec![]) };
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for m in page.messages {
+            let head = format!("{} {} {}", m.from, m.to, m.subject);
+            let hit = matches_all(&words, &head) || {
+                let body: Option<MessageDetail> = read(body_path(&dir, &folder, m.uid));
+                body.is_some_and(|b| {
+                    let text = if b.text.trim().is_empty() { b.html.as_deref().map(strip_tags).unwrap_or_default() } else { b.text };
+                    matches_all(&words, &format!("{head} {} {text}", b.cc.join(" ")))
+                })
+            };
+            if hit { out.push(m); }
+            if out.len() >= 500 { break; }
+        }
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn words_match_anywhere() {
+        let w = vec!["trail".to_string(), "ava".to_string()];
+        assert!(matches_all(&w, "Ava Martinez: Weekend TRAIL plan"));
+        assert!(!matches_all(&w, "Weekend plan"));
+        assert_eq!(strip_tags("<p>Hi <b>there</b></p>").split_whitespace().collect::<Vec<_>>(), ["Hi", "there"]);
+    }
+}

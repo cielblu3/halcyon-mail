@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 mod automation;
 mod offline;
+mod desktop;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +88,8 @@ struct AppState {
     ui_busy: AtomicBool,
     /// A message a notification asked to open, waiting for the window to pick it up.
     pending_open: StdMutex<Option<OpenTarget>>,
+    /// A jump-list task (New Message, Calendar, Contacts) waiting for the window.
+    pending_action: StdMutex<Option<String>>,
 }
 
 /// What we keep on disk. The password lives in Windows Credential Manager, never here.
@@ -973,13 +976,39 @@ struct SendResult {
     sent_folder: Option<String>,
     /// Why the copy could not be saved (the message itself was sent).
     save_error: Option<String>,
+    /// Not sent because we're offline: it waits in the Outbox and goes out once we're back.
+    outbox: bool,
 }
 
-async fn deliver(c: Arc<ImapClient>, id: String, message: OutgoingMessage) -> SendResult {
+/// The Message-ID header of a raw message, without the angle brackets.
+fn raw_message_id(raw: &[u8]) -> Option<String> {
+    let head = &raw[..raw.len().min(16 * 1024)];
+    let text = String::from_utf8_lossy(head);
+    for line in text.split("\r\n") {
+        if line.is_empty() { break; }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("message-id") {
+                let v = v.trim().trim_matches(|c| c == '<' || c == '>');
+                if !v.is_empty() { return Some(v.to_string()); }
+            }
+        }
+    }
+    None
+}
+
+async fn deliver(app: &AppHandle, c: Arc<ImapClient>, id: String, message: OutgoingMessage) -> SendResult {
     let raw = match smtp::send(c.account(), &message).await {
-        Ok(raw) => raw,
-        Err(e) => return SendResult { id, error: Some(err(e)), sent_folder: None, save_error: None },
+        Ok(raw) => {
+            offline::set_online(app, true);
+            raw
+        }
+        Err(e) => return SendResult { id, error: Some(err(e)), ..Default::default() },
     };
+    if let Some(days) = message.follow_up_days {
+        if let Some(mid) = raw_message_id(&raw) {
+            automation::add_follow_up(app, &c.account().email, &mid, &message, days);
+        }
+    }
     let (sent_folder, save_error) = match c.save_to_sent(&raw).await {
         Ok(f) => (Some(f), None),
         Err(e) => (None, Some(err(e))),
@@ -987,7 +1016,7 @@ async fn deliver(c: Arc<ImapClient>, id: String, message: OutgoingMessage) -> Se
     if let Some(draft) = &message.draft_id {
         let _ = c.delete_draft(draft).await;
     }
-    SendResult { id, error: None, sent_folder, save_error }
+    SendResult { id, error: None, sent_folder, save_error, outbox: false }
 }
 
 /// Sends after `delay_secs` (0 = now). Until then `cancel_send` can take it back.
@@ -1011,7 +1040,16 @@ async fn queue_send(
         if handle.state::<AppState>().pending_sends.lock().unwrap().remove(&task_id).is_none() {
             return;
         }
-        let result = deliver(c, task_id, message).await;
+        let email = c.account().email.clone();
+        let mut result = deliver(&handle, c, task_id, message.clone()).await;
+        // No connection: keep it in the Outbox and send it once we're back online.
+        if result.error.as_deref().is_some_and(automation::is_network_error) {
+            if automation::put_in_outbox(&handle, &email, message).is_ok() {
+                result.error = None;
+                result.outbox = true;
+                offline::set_online(&handle, false);
+            }
+        }
         // A failure must never go unnoticed, even with the window closed.
         if let Some(e) = &result.error {
             if !window_is_active(&handle) {
@@ -1303,7 +1341,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
 pub fn run() {
     tauri::Builder::default()
         // Must be first: launching the .exe again just brings the running app forward.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            show_main_window(app);
+            if let Some(a) = desktop::action_from_args(args) {
+                desktop::queue_action(app, a);
+            }
+        }))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![HIDDEN_ARG])))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -1312,6 +1355,10 @@ pub fn run() {
             let handle = app.handle().clone();
             // Before anything reads settings or the window's storage: bring over Cirrus Mail's.
             migrate_from_cirrus(&handle);
+            desktop::set_app_id(&handle.config().identifier);
+            if let Some(a) = desktop::action_from_args(std::env::args()) {
+                *app.state::<AppState>().pending_action.lock().unwrap() = Some(a.to_string());
+            }
             // The window is created here (not from the config) so the migration above can copy
             // its saved settings before WebView2 opens its storage.
             let prefs = load_prefs(&handle);
@@ -1321,6 +1368,10 @@ pub fn run() {
                 ensure_main_window(&handle);
             }
             register_for_notifications(&handle);
+            let id = handle.config().identifier.clone();
+            std::thread::spawn(move || {
+                let _ = desktop::install_jump_list(&id);
+            });
             let tray = build_tray(&handle)?;
             tray.set_visible(prefs.show_tray_icon)?;
             let state = app.state::<AppState>();
@@ -1364,6 +1415,10 @@ pub fn run() {
             save_pdf,
             set_ui_busy,
             take_pending_open,
+            desktop::take_pending_action,
+            desktop::set_taskbar_badge,
+            offline::offline_search,
+            automation::dismiss_follow_up,
             microsoft_sign_in,
             cancel_microsoft_sign_in,
             list_accounts,

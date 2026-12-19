@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "halcyon-mail"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1585,6 +1585,7 @@ dependencies = [
  "tauri-winrt-notification",
  "tokio",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
  "winreg",

@@ -126,6 +126,9 @@
           <button type="button" id="compose-save" class="icon-btn" title="Save draft (Ctrl+S)">
             <svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5zM8 4v5h8V4M8 20v-6h8v6"/></svg>
           </button>
+          <button type="button" id="compose-followup" class="icon-btn" title="Remind me if nobody replies" aria-haspopup="menu">
+            <svg viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0v4l2 3H4l2-3zM10 19a2 2 0 0 0 4 0"/></svg><span class="fu-days hidden" id="fu-days"></span>
+          </button>
           <span class="send-group"><button type="submit" id="compose-send" class="btn primary small-btn" title="Send (Ctrl+Enter)">Send</button><button type="button" id="compose-later" class="btn primary small-btn later" title="Send later"><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button></span>
         </div>
       </header>
@@ -210,6 +213,26 @@
                 <option value="light">Light</option>
                 <option value="dark">Dark</option>
               </select></label>
+            <label class="setting"><span>Accent color</span>
+              <select data-key="accent">
+                <option value="default">Blue (default)</option>
+                <option value="#8e44ef">Purple</option>
+                <option value="#e8458b">Pink</option>
+                <option value="#e5484d">Red</option>
+                <option value="#f2811d">Orange</option>
+                <option value="#d4a20b">Yellow</option>
+                <option value="#2fa84f">Green</option>
+                <option value="#0f9ba8">Teal</option>
+                <option value="#6e6e73">Graphite</option>
+              </select></label>
+            <label class="setting"><span>Message list</span>
+              <select data-key="density">
+                <option value="compact">Compact</option>
+                <option value="regular">Regular</option>
+                <option value="roomy">Roomy</option>
+              </select></label>
+            <label class="setting"><span>Show the unread count on the taskbar icon</span>
+              <input type="checkbox" class="switch" data-key="taskbarBadge" /></label>
             <div class="setting"><span>New mail</span><span id="push-status" class="status">Arrives instantly (push)</span></div>
             <label class="setting"><span>Show Windows notifications for new mail</span>
               <input type="checkbox" class="switch" data-pref="notifications" /></label>
@@ -401,6 +424,7 @@
           <div class="sc"><span class="keys"><kbd>F6</kbd> / <kbd>Shift+F6</kbd></span><span>Move between mailboxes, messages and the reading pane</span></div>
           <div class="sc"><span class="keys"><kbd>Shift+F10</kbd></span><span>Menu for the selected message</span></div>
           <div class="sc"><span class="keys"><kbd>Ctrl+P</kbd></span><span>Print</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+K</kbd></span><span>Command palette: type any action, like “move to Receipts”</span></div>
         </section>
         <section><h4>Messages</h4>
           <div class="sc"><span class="keys"><kbd>N</kbd></span><span>New message</span></div>
@@ -456,7 +480,7 @@
         <li><strong>New mail arrives instantly</strong> and shows a Windows notification. Closing the window keeps Halcyon Mail running in the tray.</li>
         <li><strong>Right-click a message</strong> to snooze it, mute the conversation, move it to Junk or add the sender to VIPs.</li>
         <li><strong>More accounts:</strong> add Gmail, Outlook.com, Yahoo or any IMAP account in Settings › Accounts. All Inboxes shows them together.</li>
-        <li><strong>Keyboard:</strong> press <kbd>?</kbd> for every shortcut, and <kbd>F6</kbd> to move between panes.</li>
+        <li><strong>Keyboard:</strong> press <kbd>Ctrl+K</kbd> and type what you want to do, <kbd>?</kbd> for every shortcut, and <kbd>F6</kbd> to move between panes.</li>
       </ul>
       <div class="modal-actions"><button id="welcome-ok" class="btn primary" type="button">Get Started</button></div>
     </div>
@@ -488,6 +512,7 @@
   <div id="drag-ghost" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7l9 6 9-6M4 5h16v14H4z"/></svg><span></span><b></b></div>
   <div id="action-toast" class="toast action hidden"><span id="action-text"></span><button id="action-btn" class="toast-btn"></button></div>
   <script src="app.js"></script>
+  <script src="extras.js"></script>
   <div id="print-root" aria-hidden="true"></div>
 </body>
 </html>

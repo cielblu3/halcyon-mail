@@ -23,6 +23,10 @@ Halcyon Mail is an independent project. It is not made by, affiliated with, or e
 **Reading and organising**
 - Click a message to read it. ↑/↓ (or J/K) move through the list; F6 jumps between mailboxes, messages and the reading pane.
 - On a touchscreen or touchpad, swipe a message right to archive or left to delete.
+- Press Ctrl+K and type what you want to do: "move to Receipts", "dark", "new message"…
+- Right-click a message › Pin to Top keeps it above everything else in that mailbox.
+- The bell next to Send: pick "If no reply in 3 days" and Halcyon Mail reminds you (Scheduled › Waiting for a reply) if nobody answers.
+- Sending while offline puts the message in the Outbox; it goes out by itself once you're back online.
 - Folders: click + next to Mailboxes to make a new folder. Right-click one of your folders to make a folder inside it, rename it or delete it (its messages go to Trash first).
 - Right-click a message for everything else: snooze, mute the conversation, Move to Junk, Move to, VIP, rules, Print, Save as PDF or .eml.
 - Newsletters show an Unsubscribe link above the message.
@@ -120,6 +124,8 @@ cargo run -p mail-core --example smoke
 - Mute a conversation, notifications per account, and do-not-disturb hours
 - Templates and quick replies; swipe actions in the message list
 - Create, rename and delete your own folders, shown as a tree
+- Pin mail to the top, Ctrl+K command palette, follow-up reminders and an Outbox for mail sent offline
+- Instant search in saved mail (works offline), accent colors, list density, taskbar unread badge and jump list
 - Welcome guide, What's New and an About page (Settings › About)
 - Stays quick with very large mailboxes: the list draws in chunks and selection updates only what changed
 - Several accounts: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its

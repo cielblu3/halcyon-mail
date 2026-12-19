@@ -106,6 +106,9 @@ pub struct OutgoingMessage {
     /// Files to attach.
     #[serde(default)]
     pub attachments: Vec<OutgoingAttachment>,
+    /// Remind the sender if nobody has replied after this many days.
+    #[serde(default)]
+    pub follow_up_days: Option<u32>,
 }
 
 /// A file attached in the composer; `data` is base64.

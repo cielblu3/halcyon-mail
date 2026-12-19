@@ -666,6 +666,13 @@ impl ImapClient {
         }.await)
     }
 
+    /// How many messages in `folder` reply to the message with this Message-ID.
+    pub async fn replies_to(&self, folder: &str, message_id: &str) -> Result<usize> {
+        let id = format!("<{}>", message_id.trim().trim_matches(|c| c == '<' || c == '>'));
+        let q = imap_quote(&id);
+        Ok(self.search_uids(folder, &format!("OR HEADER In-Reply-To {q} HEADER References {q}")).await?.len())
+    }
+
     async fn summaries(&self, folder: &str, mut uids: Vec<u32>, limit: usize) -> Result<Vec<MessageSummary>> {
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(limit);
