@@ -2865,6 +2865,7 @@ function senderItems(m) {
   return [
     { label: vip ? "Remove from VIPs" : "Add Sender to VIPs", icon: ICONS.vip, action: () => toggleVip(m.from) },
     { label: "Create Rule for Sender…", icon: '<path d="M4 6h16M4 12h10M4 18h6"/>', action: () => newRuleFrom(m) },
+    ...(state.accounts.some((a) => a.provider === "icloud") ? [{ label: "Add Sender to Contacts", icon: '<circle cx="12" cy="9" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>', action: () => addSenderToContacts(m.from) }] : []),
   ];
 }
 
@@ -4054,6 +4055,10 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.21.0", ["Contacts: your iCloud contacts, searchable, with letter headings. Add, change and delete contacts; they sync with your iPhone and Mac",
+    "Emails, phone numbers, addresses, birthday and notes, with Home, Work and Mobile labels",
+    "Right-click a sender's name in a message › Add Sender to Contacts",
+    "Contacts is also in the taskbar jump list and in Ctrl+K"]],
   ["0.20.0", ["Calendar: your iCloud calendars by day, week or month. Add, change and delete events; they sync with your iPhone and Mac",
     "Meeting invitations in mail show a card: Accept, Maybe or Decline adds the event to your calendar and tells the organizer",
     "Switch between Mail and Calendar at the top of the sidebar, or from the taskbar icon's menu"]],

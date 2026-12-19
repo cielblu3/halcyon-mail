@@ -14,6 +14,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 
 use crate::Account;
+use crate::vcard::{self, Card};
 
 pub const ICLOUD_CARDDAV: &str = "https://contacts.icloud.com/";
 
@@ -254,8 +255,8 @@ pub(crate) fn basic_auth(account: &Account) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", account.email, account.password))
 }
 
-/// Downloads every contact that has an email address.
-pub async fn fetch_contacts(account: &Account) -> Result<Vec<Contact>> {
+/// Finds the account's address books.
+pub async fn address_books(account: &Account) -> Result<Vec<String>> {
     let auth = basic_auth(account);
     let (url, body) = dav(
         "PROPFIND",
@@ -293,14 +294,18 @@ pub async fn fetch_contacts(account: &Account) -> Result<Vec<Contact>> {
         &auth,
     )
     .await?;
-    let books: Vec<String> = elements(&body, "response")
+    Ok(elements(&body, "response")
         .into_iter()
         .filter(|r| elements(r, "resourcetype").first().is_some_and(|t| !elements(t, "addressbook").is_empty()))
         .filter_map(|r| elements(r, "href").first().map(|h| join_url(&url, &unescape(h))))
-        .collect();
+        .collect())
+}
 
-    let mut out: Vec<Contact> = Vec::new();
-    for book in books {
+/// Downloads every contact card (people only, not groups) with its location and version.
+pub async fn fetch_cards(account: &Account) -> Result<Vec<Card>> {
+    let auth = basic_auth(account);
+    let mut out: Vec<Card> = Vec::new();
+    for book in address_books(account).await? {
         // List the cards, then fetch them in batches.
         let (burl, body) = dav(
             "PROPFIND",
@@ -319,20 +324,104 @@ pub async fn fetch_contacts(account: &Account) -> Result<Vec<Contact>> {
         for batch in cards.chunks(200) {
             let hrefs: String = batch.iter().map(|h| format!("<d:href>{}</d:href>", h.replace('&', "&amp;"))).collect();
             let q = format!(
-                r#"<?xml version="1.0"?><c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><c:address-data/></d:prop>{hrefs}</c:addressbook-multiget>"#
+                r#"<?xml version="1.0"?><c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop>{hrefs}</c:addressbook-multiget>"#
             );
-            let (_, body) = dav("REPORT", &burl, "1", &q, &auth).await?;
-            for card in elements(&body, "address-data") {
-                for c in parse_vcard(&unescape(card)) {
-                    if !out.iter().any(|o| o.email == c.email) {
-                        out.push(c);
-                    }
-                }
+            let (url, body) = dav("REPORT", &burl, "1", &q, &auth).await?;
+            out.extend(parse_multiget(&url, &book, &account.email, &body));
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
+}
+
+/// Cards from an addressbook-multiget answer.
+pub fn parse_multiget(base: &str, book: &str, account: &str, xml: &str) -> Vec<Card> {
+    let mut out = Vec::new();
+    for r in elements(xml, "response") {
+        let Some(data) = elements(r, "address-data").first().map(|d| unescape(d)) else { continue };
+        if vcard::is_group(&data) {
+            continue;
+        }
+        let mut c = vcard::parse(&data);
+        c.href = elements(r, "href").first().map(|h| join_url(base, &unescape(h))).unwrap_or_default();
+        c.etag = elements(r, "getetag").first().map(|e| unescape(e)).unwrap_or_default();
+        c.book = book.to_string();
+        c.account = account.to_string();
+        out.push(c);
+    }
+    out
+}
+
+/// Name and address pairs for autocomplete.
+pub fn contacts_from_cards(cards: &[Card]) -> Vec<Contact> {
+    let mut out: Vec<Contact> = Vec::new();
+    for c in cards {
+        for e in &c.emails {
+            let email = e.value.trim().to_lowercase();
+            if email.contains('@') && !out.iter().any(|o| o.email == email) {
+                out.push(Contact { name: c.name.clone(), email });
             }
         }
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.email.cmp(&b.email)));
-    Ok(out)
+    out
+}
+
+/// Downloads every contact that has an email address.
+pub async fn fetch_contacts(account: &Account) -> Result<Vec<Contact>> {
+    Ok(contacts_from_cards(&fetch_cards(account).await?))
+}
+
+fn rev_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    crate::ics::utc_stamp(secs)
+}
+
+async fn put_card(auth: &str, href: &str, text: &str, cond: &str) -> Result<()> {
+    let (_, r) = dav_any("PUT", href, &format!("Content-Type: text/vcard; charset=utf-8\r\n{cond}"), text, auth).await?;
+    match r.status {
+        200..=299 => Ok(()),
+        412 => bail!("This contact was changed somewhere else meanwhile. Reopen it and try again."),
+        s => bail!("iCloud Contacts answered HTTP {s}"),
+    }
+}
+
+/// Creates a contact (no `href`) or changes one, keeping the fields the form doesn't show.
+/// Returns the contact's location.
+pub async fn save_card(account: &Account, book: &str, href: Option<&str>, card: &Card) -> Result<String> {
+    let auth = basic_auth(account);
+    match href {
+        None => {
+            let mut b = [0u8; 16];
+            let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b);
+            let uid: String = b.iter().map(|x| format!("{x:02X}")).collect();
+            let href = format!("{}/{uid}.vcf", book.trim_end_matches('/'));
+            put_card(&auth, &href, &vcard::new_card(&uid, card, &rev_now()), "If-None-Match: *\r\n").await?;
+            Ok(href)
+        }
+        Some(h) => {
+            let (_, r) = dav_any("GET", h, "", "", &auth).await?;
+            match r.status {
+                200..=299 => {}
+                404 => bail!("This contact was deleted in iCloud meanwhile"),
+                s => bail!("iCloud Contacts answered HTTP {s}"),
+            }
+            let cond = r.etag.as_deref().map(|e| format!("If-Match: {e}\r\n")).unwrap_or_default();
+            put_card(&auth, h, &vcard::patch(&r.body, card, &rev_now()), &cond).await?;
+            Ok(h.to_string())
+        }
+    }
+}
+
+pub async fn delete_card(account: &Account, href: &str, etag: &str) -> Result<()> {
+    let auth = basic_auth(account);
+    let cond = if etag.is_empty() { String::new() } else { format!("If-Match: {etag}\r\n") };
+    let (_, r) = dav_any("DELETE", href, &cond, "", &auth).await?;
+    match r.status {
+        200..=299 | 404 => Ok(()),
+        412 => bail!("This contact was changed somewhere else meanwhile. Reopen it and try again."),
+        s => bail!("iCloud Contacts answered HTTP {s}"),
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +450,15 @@ mod tests {
         assert_eq!(elements("<d:a>1</d:a><D:A>2</D:A>", "a"), vec!["1", "2"]);
         assert_eq!(unescape("<![CDATA[x&y]]>"), "x&y");
         assert_eq!(unescape("a &amp;lt; b"), "a &lt; b");
+    }
+
+    #[test]
+    fn reads_multiget_without_groups() {
+        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:response><d:href>/1/carddav/card/a.vcf</d:href><d:propstat><d:prop><d:getetag>\"7\"</d:getetag><c:address-data>BEGIN:VCARD\r\nFN:Ava\r\nEMAIL:Ava@Example.com\r\nEND:VCARD</c:address-data></d:prop></d:propstat></d:response><d:response><d:href>/1/carddav/card/g.vcf</d:href><d:propstat><d:prop><c:address-data>BEGIN:VCARD\r\nFN:Family\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nEND:VCARD</c:address-data></d:prop></d:propstat></d:response></d:multistatus>";
+        let cards = parse_multiget("https://p1-contacts.icloud.com/x/", "book", "me@icloud.com", xml);
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].href.as_str(), cards[0].etag.as_str()), ("https://p1-contacts.icloud.com/1/carddav/card/a.vcf", "\"7\""));
+        assert_eq!(contacts_from_cards(&cards), vec![Contact { name: "Ava".into(), email: "ava@example.com".into() }]);
     }
 
     #[test]

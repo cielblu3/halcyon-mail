@@ -10,6 +10,7 @@ pub mod model;
 pub mod oauth;
 pub mod secrets;
 pub mod smtp;
+pub mod vcard;
 pub mod watch;
 
 pub use account::Account;

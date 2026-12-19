@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use mail_core::carddav::{self, Contact};
+use mail_core::vcard::Card;
 use mail_core::{Folder, MessageDetail, MessagePage};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -196,11 +197,15 @@ async fn download_contacts(app: &AppHandle, email: &str) -> CmdResult<usize> {
     if account.provider != "icloud" {
         return Ok(0); // CardDAV contacts come from iCloud only
     }
-    match carddav::fetch_contacts(&account).await {
-        Ok(list) => {
+    match carddav::fetch_cards(&account).await {
+        Ok(cards) => {
+            let list = carddav::contacts_from_cards(&cards);
             let n = list.len();
             if let Some(p) = contacts_file(app, &account.email) {
                 write(p, &list);
+            }
+            if let Some(d) = account_dir(app, &account.email) {
+                write(d.join("cards.json"), &cards);
             }
             *last_error().lock().unwrap() = None;
             let _ = app.emit("contacts-changed", ());
@@ -304,4 +309,88 @@ mod tests {
         assert!(!matches_all(&w, "Weekend plan"));
         assert_eq!(strip_tags("<p>Hi <b>there</b></p>").split_whitespace().collect::<Vec<_>>(), ["Hi", "there"]);
     }
+}
+
+
+// ---------- Contacts view (full cards, editable) ----------
+
+#[derive(Serialize)]
+pub struct CardsView {
+    cards: Vec<Card>,
+    error: Option<String>,
+    /// No iCloud account is signed in.
+    unavailable: bool,
+}
+
+fn cards_file(app: &AppHandle, email: &str) -> Option<PathBuf> {
+    account_dir(app, email).map(|d| d.join("cards.json"))
+}
+
+/// Every contact of every iCloud account: the saved copy at once, or fresh from iCloud with `refresh`.
+#[tauri::command]
+pub async fn contact_cards(app: AppHandle, state: State<'_, AppState>, refresh: bool) -> CmdResult<CardsView> {
+    let accounts: Vec<String> = state.clients.read().await.iter().filter(|c| c.account().provider == "icloud").map(|c| c.account().email.clone()).collect();
+    let mut error = None;
+    let mut cards = Vec::new();
+    for email in &accounts {
+        let saved = cards_file(&app, email).and_then(read::<Vec<Card>>);
+        if refresh || saved.is_none() {
+            if let Err(e) = download_contacts(&app, email).await {
+                error = Some(e);
+            }
+        }
+        cards.extend(cards_file(&app, email).and_then(read::<Vec<Card>>).unwrap_or_default());
+    }
+    cards.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(CardsView { cards, error, unavailable: accounts.is_empty() })
+}
+
+/// Creates or changes a contact in iCloud, then updates the saved copy.
+#[tauri::command]
+pub async fn contact_save(app: AppHandle, state: State<'_, AppState>, account: String, book: Option<String>, href: Option<String>, card: Card) -> CmdResult<Card> {
+    let c = client_for(&state, Some(&account)).await?;
+    let a = c.account().clone();
+    let has_something = !(card.first.trim().is_empty() && card.last.trim().is_empty() && card.company.trim().is_empty() && card.emails.iter().all(|e| e.value.trim().is_empty()) && card.phones.iter().all(|p| p.value.trim().is_empty()));
+    if !has_something {
+        return Err("Add a name, company, email or phone number".into());
+    }
+    let book = match book.filter(|b| !b.is_empty()) {
+        Some(b) => b,
+        None => carddav::address_books(&a).await.map_err(|e| e.to_string())?.into_iter().next().ok_or("iCloud Contacts has no address book")?,
+    };
+    let saved_href = carddav::save_card(&a, &book, href.as_deref(), &card).await.map_err(|e| e.to_string())?;
+    let mut out = card.clone();
+    out.name = mail_core::vcard::display_name(&card);
+    out.href = saved_href.clone();
+    out.book = book;
+    out.account = a.email.clone();
+    out.etag = String::new(); // unknown until the next download; changes then skip the version check
+    if let Some(f) = cards_file(&app, &a.email) {
+        let mut list: Vec<Card> = read(f.clone()).unwrap_or_default();
+        list.retain(|x| x.href != saved_href);
+        list.push(out.clone());
+        list.sort_by(|x, y| x.name.to_lowercase().cmp(&y.name.to_lowercase()));
+        if let Some(p) = contacts_file(&app, &a.email) {
+            write(p, &carddav::contacts_from_cards(&list));
+        }
+        write(f, &list);
+    }
+    let _ = app.emit("contacts-changed", ());
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn contact_delete(app: AppHandle, state: State<'_, AppState>, account: String, href: String, etag: String) -> CmdResult<()> {
+    let c = client_for(&state, Some(&account)).await?;
+    carddav::delete_card(c.account(), &href, &etag).await.map_err(|e| e.to_string())?;
+    if let Some(f) = cards_file(&app, &c.account().email) {
+        let mut list: Vec<Card> = read(f.clone()).unwrap_or_default();
+        list.retain(|x| x.href != href);
+        if let Some(p) = contacts_file(&app, &c.account().email) {
+            write(p, &carddav::contacts_from_cards(&list));
+        }
+        write(f, &list);
+    }
+    let _ = app.emit("contacts-changed", ());
+    Ok(())
 }

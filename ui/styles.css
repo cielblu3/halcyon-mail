@@ -692,3 +692,40 @@ small.block { display: block; font-size: 12px; margin-top: 2px; line-height: 1.4
 #confirm, #ask-text { z-index: 950; }
 .app-switch button:not(.active) span { display: none; }
 .app-switch button.active { flex: 2.2; }
+
+/* ---------- 0.21: contacts ---------- */
+.contacts-view { flex-direction: row !important; }
+.ct-list-pane { width: var(--list-w, 320px); min-width: 240px; max-width: 420px; border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+.ct-head { display: flex; align-items: center; gap: 6px; padding: 14px 10px 8px 12px; min-height: var(--head-h); box-sizing: border-box; }
+.ct-search { flex: 1; }
+.ct-status { padding: 0 14px 4px; }
+.ct-status:empty { display: none; }
+.ct-list { flex: 1; overflow-y: auto; padding: 0 6px 8px; outline: none; }
+.ct-letter { position: sticky; top: 0; background: var(--bg); font-size: 12px; font-weight: 700; color: var(--muted); padding: 8px 10px 3px; border-bottom: 1px solid var(--border); z-index: 1; }
+.ct-row { display: flex; flex-direction: column; padding: 7px 10px; border-radius: 7px; cursor: default; }
+.ct-row:hover { background: var(--row-hover); }
+.ct-row.selected { background: var(--sel); color: var(--sel-text); }
+.ct-row.selected .ct-sub { color: inherit; opacity: .85; }
+.ct-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.ct-count { padding: 6px 14px 10px; border-top: 1px solid var(--border); }
+.ct-count:empty { display: none; }
+.ct-detail { flex: 1; overflow-y: auto; min-width: 0; }
+.ct-card { max-width: 620px; margin: 0 auto; padding: 28px 32px 40px; display: flex; flex-direction: column; gap: 4px; }
+.ct-card-head { display: flex; align-items: center; gap: 16px; margin-bottom: 8px; }
+.ct-card-head .avatar { width: 64px; height: 64px; font-size: 24px; border-radius: 32px; flex: none; }
+.ct-card-head h2 { margin: 0; font-size: 22px; }
+.ct-actions { display: flex; gap: 8px; margin: 6px 0 14px; flex-wrap: wrap; }
+.ct-field { display: grid; grid-template-columns: 110px 1fr; gap: 12px; padding: 9px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.ct-label { color: var(--muted); font-size: 12.5px; padding-top: 2px; }
+.ct-value { white-space: pre-wrap; word-break: break-word; user-select: text; }
+.ct-value .link-btn { padding: 0; text-align: left; }
+.ct-edit input[type="text"], .ct-edit input[type="email"], .ct-edit input[type="tel"], .ct-edit input[type="date"], .ct-edit textarea, .ct-edit select { font: inherit; font-size: 13.5px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+.ct-edit h2 { margin: 0 0 10px; font-size: 20px; }
+.ct-edit-names { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.ct-edit-sec { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; border-top: 1px solid var(--border); }
+.ct-edit-sec > .link-btn { align-self: flex-start; font-size: 13px; }
+.ct-edit-rows { display: flex; flex-direction: column; gap: 6px; }
+.ct-edit-row { display: grid; grid-template-columns: 110px 1fr 30px; gap: 8px; align-items: start; }
+.ct-edit-row textarea, .ct-edit-sec > textarea { resize: vertical; width: 100%; }
+.ct-edit-sec > input[type="date"] { align-self: flex-start; }
+.ct-rm { width: 30px; height: 30px; }
