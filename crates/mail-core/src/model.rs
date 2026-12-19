@@ -64,6 +64,9 @@ pub struct MessageDetail {
     /// How to leave the mailing list this message came from (List-Unsubscribe), if it says.
     #[serde(default)]
     pub unsubscribe: Option<Unsubscribe>,
+    /// A meeting invitation (or update/cancellation) in the message: its iCalendar text.
+    #[serde(default)]
+    pub calendar: Option<String>,
 }
 
 /// List-Unsubscribe (RFC 2369) and one-click unsubscribe (RFC 8058).
@@ -109,6 +112,9 @@ pub struct OutgoingMessage {
     /// Remind the sender if nobody has replied after this many days.
     #[serde(default)]
     pub follow_up_days: Option<u32>,
+    /// An iCalendar object sent along (an answer to an invitation: METHOD:REPLY).
+    #[serde(default)]
+    pub calendar: Option<String>,
 }
 
 /// A file attached in the composer; `data` is base64.

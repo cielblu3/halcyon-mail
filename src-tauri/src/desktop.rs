@@ -9,7 +9,7 @@ use crate::{AppState, CmdResult};
 pub const ACTIONS: [(&str, &str); 3] = [("--compose", "compose"), ("--calendar", "calendar"), ("--contacts", "contacts")];
 
 /// What the taskbar jump list offers.
-const JUMP_TASKS: [(&str, &str); 1] = [("New Message", "--compose")];
+const JUMP_TASKS: [(&str, &str); 2] = [("New Message", "--compose"), ("Calendar", "--calendar")];
 
 /// The action a jump-list task asked for, from the command line.
 pub fn action_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<&'static str> {

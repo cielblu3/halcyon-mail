@@ -182,7 +182,26 @@ fn detail_from_raw(folder: &str, uid: u32, raw: &[u8]) -> Result<MessageDetail> 
             .map(|l| l.iter().map(|r| format!("<{r}>")).collect())
             .unwrap_or_default(),
         unsubscribe: parse_unsubscribe(m.header_raw("List-Unsubscribe"), m.header_raw("List-Unsubscribe-Post")),
+        calendar: invitation(&m),
     })
+}
+
+/// The iCalendar part of a meeting invitation (text/calendar, or an attached .ics with a METHOD).
+fn invitation(m: &mail_parser::Message<'_>) -> Option<String> {
+    for p in &m.parts {
+        let is_cal = p.content_type().is_some_and(|c| {
+            let t = format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")).to_ascii_lowercase();
+            t == "text/calendar" || t == "application/ics"
+        }) || p.attachment_name().is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
+        if !is_cal {
+            continue;
+        }
+        let text = String::from_utf8_lossy(p.contents()).to_string();
+        if crate::ics::method(&text).is_some() && text.contains("BEGIN:VEVENT") {
+            return Some(text);
+        }
+    }
+    None
 }
 
 /// Reads List-Unsubscribe: "<https://...>, <mailto:...>" (angle brackets, comma separated).

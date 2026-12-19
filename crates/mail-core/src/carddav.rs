@@ -23,13 +23,13 @@ pub struct Contact {
     pub email: String,
 }
 
-struct Url {
-    host: String,
-    port: u16,
-    path: String,
+pub(crate) struct Url {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) path: String,
 }
 
-fn parse_url(url: &str) -> Result<Url> {
+pub(crate) fn parse_url(url: &str) -> Result<Url> {
     let rest = url.strip_prefix("https://").ok_or_else(|| anyhow!("only https is supported: {url}"))?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
@@ -72,6 +72,7 @@ fn tls() -> TlsConnector {
 pub(crate) struct Response {
     pub(crate) status: u16,
     pub(crate) location: Option<String>,
+    pub(crate) etag: Option<String>,
     pub(crate) body: String,
 }
 
@@ -92,11 +93,6 @@ pub fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
         out.extend_from_slice(&data[..size]);
         data = data.get(size + 2..).unwrap_or(&[]);
     }
-}
-
-async fn request(method: &str, url: &str, depth: &str, body: &str, auth: &str) -> Result<Response> {
-    let headers = format!("Authorization: Basic {auth}\r\nDepth: {depth}\r\nContent-Type: application/xml; charset=utf-8\r\n");
-    http(method, url, &headers, body).await
 }
 
 /// One HTTPS request. `headers` are extra "Name: value\r\n" lines.
@@ -129,12 +125,15 @@ pub(crate) async fn http(method: &str, url: &str, headers: &str, body: &str) -> 
     let mut body_bytes = raw[split + 4..].to_vec();
     let status: u16 = headers.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("bad status"))?;
     let mut location = None;
+    let mut etag = None;
     let mut chunked = false;
     for line in headers.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
             if k == "location" {
                 location = Some(v.trim().to_string());
+            } else if k == "etag" {
+                etag = Some(v.trim().to_string());
             } else if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
             }
@@ -143,7 +142,7 @@ pub(crate) async fn http(method: &str, url: &str, headers: &str, body: &str) -> 
     if chunked {
         body_bytes = dechunk(&body_bytes)?;
     }
-    Ok(Response { status, location, body: String::from_utf8_lossy(&body_bytes).to_string() })
+    Ok(Response { status, location, etag, body: String::from_utf8_lossy(&body_bytes).to_string() })
 }
 
 /// One-click unsubscribe (RFC 8058): POST "List-Unsubscribe=One-Click" to the list's https link.
@@ -155,19 +154,33 @@ pub async fn one_click_unsubscribe(url: &str) -> Result<()> {
     }
 }
 
+pub(crate) fn service_name(url: &str) -> &'static str {
+    if url.contains("caldav") { "iCloud Calendar" } else { "iCloud Contacts" }
+}
+
 /// Sends a request, following up to 3 redirects.
-async fn dav(method: &str, url: &str, depth: &str, body: &str, auth: &str) -> Result<(String, String)> {
+pub(crate) async fn dav(method: &str, url: &str, depth: &str, body: &str, auth: &str) -> Result<(String, String)> {
+    let headers = format!("Depth: {depth}\r\nContent-Type: application/xml; charset=utf-8\r\n");
+    let (url, r) = dav_any(method, url, &headers, body, auth).await?;
+    match r.status {
+        200..=299 => Ok((url, r.body)),
+        401 | 403 => bail!("{} refused the sign-in (HTTP {}). It uses your Apple ID and app-specific password.", service_name(&url), r.status),
+        s => bail!("{} answered HTTP {s}", service_name(&url)),
+    }
+}
+
+/// Any DAV request with Basic auth, following redirects. Returns the final URL and the answer,
+/// whatever its status (the caller decides what a 404 or 412 means).
+pub(crate) async fn dav_any(method: &str, url: &str, headers: &str, body: &str, auth: &str) -> Result<(String, Response)> {
     let mut url = url.to_string();
     for _ in 0..4 {
-        let r = request(method, &url, depth, body, auth).await?;
+        let r = http(method, &url, &format!("Authorization: Basic {auth}\r\n{headers}"), body).await?;
         match r.status {
-            200..=299 => return Ok((url, r.body)),
             301 | 302 | 307 | 308 => {
-                let to = r.location.ok_or_else(|| anyhow!("redirect without location"))?;
+                let to = r.location.clone().ok_or_else(|| anyhow!("redirect without location"))?;
                 url = join_url(&url, &to);
             }
-            401 | 403 => bail!("iCloud Contacts refused the sign-in (HTTP {}). It uses your Apple ID and app-specific password.", r.status),
-            s => bail!("iCloud Contacts answered HTTP {s}"),
+            _ => return Ok((url, r)),
         }
     }
     bail!("too many redirects")
@@ -237,7 +250,7 @@ pub fn parse_vcard(card: &str) -> Vec<Contact> {
     emails.into_iter().map(|email| Contact { name: name.clone(), email }).collect()
 }
 
-fn basic_auth(account: &Account) -> String {
+pub(crate) fn basic_auth(account: &Account) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", account.email, account.password))
 }
 

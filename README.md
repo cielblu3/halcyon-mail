@@ -27,6 +27,8 @@ Halcyon Mail is an independent project. It is not made by, affiliated with, or e
 - Right-click a message › Pin to Top keeps it above everything else in that mailbox.
 - The bell next to Send: pick "If no reply in 3 days" and Halcyon Mail reminds you (Scheduled › Waiting for a reply) if nobody answers.
 - Sending while offline puts the message in the Outbox; it goes out by itself once you're back online.
+- Calendar: click Calendar at the top of the sidebar. Click a day or a time to add an event, click an event to change or delete it. Tick calendars in the sidebar to show or hide them.
+- An invitation in your mail shows a card with Accept, Maybe and Decline. Your answer adds the event to your calendar and, unless you untick "Let the organizer know", sends the organizer a reply.
 - Folders: click + next to Mailboxes to make a new folder. Right-click one of your folders to make a folder inside it, rename it or delete it (its messages go to Trash first).
 - Right-click a message for everything else: snooze, mute the conversation, Move to Junk, Move to, VIP, rules, Print, Save as PDF or .eml.
 - Newsletters show an Unsubscribe link above the message.
@@ -126,6 +128,7 @@ cargo run -p mail-core --example smoke
 - Create, rename and delete your own folders, shown as a tree
 - Pin mail to the top, Ctrl+K command palette, follow-up reminders and an Outbox for mail sent offline
 - Instant search in saved mail (works offline), accent colors, list density, taskbar unread badge and jump list
+- Calendar (iCloud): day, week and month views; add, change and delete events; meeting invitations with Accept / Maybe / Decline
 - Welcome guide, What's New and an About page (Settings › About)
 - Stays quick with very large mailboxes: the list draws in chunks and selection updates only what changed
 - Several accounts: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its

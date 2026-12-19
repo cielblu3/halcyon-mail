@@ -1348,6 +1348,7 @@ function messageParts(m, rerender, autoHeight) {
   const parts = [];
   if (m.attachments.length) parts.push(attachmentStrip(m));
 
+  if (m.calendar && !isDraftsFolder(m.folder)) parts.unshift(inviteCard(m));
   if (m.unsubscribe && !isDraftsFolder(m.folder)) parts.push(unsubscribeBar(m));
   if (isDraftsFolder(m.folder)) {
     const bar = el("div", "image-bar");
@@ -2241,10 +2242,12 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "s" && ev.ctrlKey) { ev.preventDefault(); saveDraft(false); }
     return;
   }
-  if (!$("confirm").classList.contains("hidden") || ["welcome", "whats-new", "ask-text"].some((id) => !$(id).classList.contains("hidden"))) return;
+  if (!$("confirm").classList.contains("hidden") || ["welcome", "whats-new", "ask-text", "event-editor", "contact-editor"].some((id) => $(id) && !$(id).classList.contains("hidden"))) return;
   if (ev.key === "Escape" && document.querySelector(".ctx-menu")) { closeMenus(); return; }
   if (ev.ctrlKey && (ev.key === "k" || ev.key === "K") && !$("app").classList.contains("hidden")) { ev.preventDefault(); openPalette(); return; }
   if ($("app").classList.contains("hidden") || ev.target.matches("input, textarea")) return;
+  // Calendar and Contacts have their own keys.
+  if (($("app").dataset.mode || "mail") !== "mail") return;
   if (ev.ctrlKey && (ev.key === "a" || ev.key === "A")) { selectAll(); ev.preventDefault(); return; }
   if (ev.ctrlKey && (ev.key === "p" || ev.key === "P")) { ev.preventDefault(); printMessage(); return; }
   if ((ev.ctrlKey && (ev.key === "f" || ev.key === "F")) || ev.key === "/") { $("search").focus(); $("search").select(); ev.preventDefault(); return; }
@@ -4051,6 +4054,9 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.20.0", ["Calendar: your iCloud calendars by day, week or month. Add, change and delete events; they sync with your iPhone and Mac",
+    "Meeting invitations in mail show a card: Accept, Maybe or Decline adds the event to your calendar and tells the organizer",
+    "Switch between Mail and Calendar at the top of the sidebar, or from the taskbar icon's menu"]],
   ["0.19.0", ["Pin important mail to the top (right-click › Pin to Top)",
     "Command palette: press Ctrl+K and type what you want, like “move to Receipts”",
     "Follow-up reminders: the bell next to Send reminds you if nobody replies",

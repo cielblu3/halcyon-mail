@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 mod automation;
 mod offline;
+mod calendar;
 mod desktop;
 
 use std::path::PathBuf;
@@ -1415,6 +1416,11 @@ pub fn run() {
             save_pdf,
             set_ui_busy,
             take_pending_open,
+            calendar::calendar_list,
+            calendar::calendar_events,
+            calendar::calendar_save,
+            calendar::calendar_delete,
+            calendar::invite_respond,
             desktop::take_pending_action,
             desktop::set_taskbar_badge,
             offline::offline_search,

@@ -40,11 +40,11 @@ fn enabled(app: &AppHandle) -> bool {
     app.state::<AppState>().prefs.lock().unwrap().offline_cache
 }
 
-fn read<T: DeserializeOwned>(path: PathBuf) -> Option<T> {
+pub(crate) fn read<T: DeserializeOwned>(path: PathBuf) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-fn write<T: Serialize>(path: PathBuf, value: &T) {
+pub(crate) fn write<T: Serialize>(path: PathBuf, value: &T) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
