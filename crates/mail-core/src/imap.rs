@@ -501,7 +501,7 @@ impl ImapClient {
         Ok(listed_attachments(&m).collect())
     }
 
-    async fn raw(&self, folder: &str, uid: u32) -> Result<Vec<u8>> {
+    pub async fn raw(&self, folder: &str, uid: u32) -> Result<Vec<u8>> {
         with_session!(self.fg, s, sel => async {
             select_cached(s, sel, folder).await?;
             let fetches: Vec<Fetch> = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;

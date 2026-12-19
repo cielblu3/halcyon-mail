@@ -3,6 +3,7 @@ mod automation;
 mod offline;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mail_core::watch::{WatchEvent, watch_inbox};
@@ -48,11 +49,13 @@ struct Prefs {
     rules: Vec<automation::Rule>,
     /// Keep the folder list, newest messages and read mail on this PC for offline use.
     offline_cache: bool,
+    /// Close the window's WebView2 (most of the app's memory) a minute after it goes to the tray.
+    free_memory_in_tray: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, free_memory_in_tray: true }
     }
 }
 
@@ -70,6 +73,14 @@ struct AppState {
     schedule_lock: StdMutex<()>,
     /// Messages waiting out the undo-send delay, by send id.
     pending_sends: StdMutex<HashMap<String, JoinHandle<()>>>,
+    /// Accounts are loaded once, by whichever comes first: start-up or the window.
+    restored: tokio::sync::Mutex<bool>,
+    /// Bumped whenever the window is shown, so a pending "free memory" step knows to stop.
+    show_gen: AtomicU64,
+    /// The window has unsaved work (a message being written), so it must not be closed.
+    ui_busy: AtomicBool,
+    /// A message a notification asked to open, waiting for the window to pick it up.
+    pending_open: StdMutex<Option<OpenTarget>>,
 }
 
 /// What we keep on disk. The password lives in Windows Credential Manager, never here.
@@ -139,12 +150,65 @@ async fn list_accounts(state: State<'_, AppState>) -> CmdResult<Vec<AccountInfo>
     Ok(state.clients.read().await.iter().map(|c| info(c.account())).collect())
 }
 
-fn show_main_window(app: &AppHandle) {
+/// The main window, created again if it was closed to save memory.
+fn ensure_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(w) = app.get_webview_window("main") {
+        return Some(w);
+    }
+    let config = app.config().app.windows.iter().find(|w| w.label == "main").cloned()?;
+    let w = tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()?;
+    let dark = w.theme().map(|t| t == tauri::Theme::Dark).unwrap_or(false);
+    style_titlebar(&w, dark);
+    Some(w)
+}
+
+fn show_main_window(app: &AppHandle) {
+    app.state::<AppState>().show_gen.fetch_add(1, Ordering::SeqCst);
+    if let Some(w) = ensure_main_window(app) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// Hides the window to the tray. After a minute there, its WebView2 is closed to give back
+/// its memory (often 150 MB or more); mail checks, notifications and scheduled sends keep
+/// running in Rust, and the window is rebuilt when it's opened again.
+fn hide_to_tray(window: &tauri::Window) {
+    let _ = window.hide();
+    let app = window.app_handle().clone();
+    let state = app.state::<AppState>();
+    let gen_at_hide = state.show_gen.load(Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let state = app.state::<AppState>();
+            if state.show_gen.load(Ordering::SeqCst) != gen_at_hide || !state.prefs.lock().unwrap().free_memory_in_tray {
+                return;
+            }
+            let Some(w) = app.get_webview_window("main") else { return };
+            if w.is_visible().unwrap_or(true) {
+                return;
+            }
+            if state.ui_busy.load(Ordering::SeqCst) {
+                continue; // a message is being written: try again later
+            }
+            let _ = w.destroy();
+            return;
+        }
+    });
+}
+
+/// The window tells us when it holds unsaved work (an open message being written).
+#[tauri::command]
+fn set_ui_busy(state: State<'_, AppState>, busy: bool) {
+    state.ui_busy.store(busy, Ordering::SeqCst);
+}
+
+/// The message a clicked notification wants opened, if the window hasn't opened it yet.
+#[tauri::command]
+fn take_pending_open(state: State<'_, AppState>) -> Option<OpenTarget> {
+    state.pending_open.lock().unwrap().take()
 }
 
 fn window_is_active(app: &AppHandle) -> bool {
@@ -256,16 +320,29 @@ async fn restore_session(app: AppHandle, state: State<'_, AppState>) -> CmdResul
         let a = c.account();
         return Ok(Some(SavedAccount { email: a.email.clone(), display_name: a.display_name.clone() }));
     }
+    restore_accounts(&app).await?;
+    let clients = state.clients.read().await;
+    Ok(clients.first().map(|c| SavedAccount { email: c.account().email.clone(), display_name: c.account().display_name.clone() }))
+}
+
+/// Loads the saved accounts and starts watching their inboxes, once per run. Runs at start-up
+/// too, so new-mail notifications work even before (or without) the window being opened.
+async fn restore_accounts(app: &AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let mut done = state.restored.lock().await;
+    if *done {
+        return Ok(());
+    }
     let mut clients = Vec::new();
-    for mut account in load_accounts(&app) {
+    for mut account in load_accounts(app) {
         let Some(password) = secrets::load_password(&account.email).map_err(err)? else { continue };
         account.password = password;
-        start_watcher(&app, account.clone());
+        start_watcher(app, account.clone());
         clients.push(Arc::new(ImapClient::new(account)));
     }
-    let primary = clients.first().map(|c| SavedAccount { email: c.account().email.clone(), display_name: c.account().display_name.clone() });
     *state.clients.write().await = clients;
-    Ok(primary)
+    *done = true;
+    Ok(())
 }
 
 /// Signs in to an account: the first one, or another one added from Settings.
@@ -599,6 +676,83 @@ async fn save_attachments(app: AppHandle, state: State<'_, AppState>, account: O
     Ok(saved)
 }
 
+/// A file name for a message: its subject, made safe for Windows.
+fn message_file_name(subject: &str, ext: &str) -> String {
+    let base = mail_core::imap::safe_filename(subject.trim());
+    let base: String = base.chars().take(80).collect();
+    let base = base.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    format!("{}.{ext}", if base.is_empty() { "Message" } else { base })
+}
+
+/// Saves the original message (all headers and parts) as an .eml file in Downloads.
+#[tauri::command]
+async fn save_eml(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32, subject: String) -> CmdResult<String> {
+    let raw = client_for(&state, account.as_deref()).await?.raw(&folder, uid).await.map_err(err)?;
+    let dir = app.path().download_dir().map_err(err)?;
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let path = unique_path(&dir, &message_file_name(&subject, "eml"));
+    std::fs::write(&path, raw).map_err(err)?;
+    Ok(path.display().to_string())
+}
+
+/// Saves the window's print layout (the message the page has prepared) as a PDF in Downloads,
+/// using WebView2's own PDF printer: no print dialog.
+#[cfg(windows)]
+#[tauri::command]
+async fn save_pdf(app: AppHandle, window: tauri::WebviewWindow, subject: String) -> CmdResult<String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_7, ICoreWebView2Environment6};
+    use webview2_com::PrintToPdfCompletedHandler;
+    use windows_core::{HSTRING, Interface};
+
+    let dir = app.path().download_dir().map_err(err)?;
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let path = unique_path(&dir, &message_file_name(&subject, "pdf"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let tx = Arc::new(StdMutex::new(Some(tx)));
+    let done = move |tx: &Arc<StdMutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>, r: Result<(), String>| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(r);
+        }
+    };
+    let target = HSTRING::from(path.as_os_str());
+    let tx2 = tx.clone();
+    window
+        .with_webview(move |wv| {
+            let started = (|| -> windows_core::Result<()> {
+                unsafe {
+                    let core: ICoreWebView2_7 = wv.controller().CoreWebView2()?.cast()?;
+                    let env: ICoreWebView2Environment6 = wv.environment().cast()?;
+                    let settings = env.CreatePrintSettings()?;
+                    settings.SetShouldPrintBackgrounds(true)?;
+                    settings.SetShouldPrintHeaderAndFooter(false)?;
+                    let tx3 = tx2.clone();
+                    let handler = PrintToPdfCompletedHandler::create(Box::new(move |hr: windows_core::Result<()>, ok: bool| {
+                        let r = match hr {
+                            Ok(()) if ok => Ok(()),
+                            Ok(()) => Err("The PDF could not be written".to_string()),
+                            Err(e) => Err(format!("The PDF could not be written ({e})")),
+                        };
+                        done(&tx3, r);
+                        Ok(())
+                    }));
+                    core.PrintToPdf(&target, &settings, &handler)
+                }
+            })();
+            if let Err(e) = started {
+                done(&tx2, Err(format!("Saving as PDF isn't available ({e}). Use Print and choose Microsoft Print to PDF.")));
+            }
+        })
+        .map_err(err)?;
+    tokio::time::timeout(std::time::Duration::from_secs(60), rx).await.map_err(|_| "Saving the PDF timed out".to_string())?.map_err(err)??;
+    Ok(path.display().to_string())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn save_pdf(_subject: String) -> CmdResult<String> {
+    Err("Saving as PDF needs Windows. Use Print instead.".into())
+}
+
 /// Shows a saved attachment in File Explorer (only files in Downloads).
 #[tauri::command]
 fn reveal_saved(app: AppHandle, path: String) -> CmdResult<()> {
@@ -802,9 +956,13 @@ fn show_toast(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarge
         .text1(body)
         .sound(if sound { Some(Sound::Mail) } else { None })
         .on_activated(move |_| {
-            show_main_window(&handle);
             if let Some(t) = &target {
-                let _ = handle.emit("open-message", t.clone());
+                // A freshly built window picks this up once it has loaded.
+                *handle.state::<AppState>().pending_open.lock().unwrap() = Some(t.clone());
+            }
+            show_main_window(&handle);
+            if target.is_some() {
+                let _ = handle.emit("open-message", ());
             }
             Ok(())
         })
@@ -998,11 +1156,12 @@ pub fn run() {
             migrate_from_cirrus(&handle);
             // The window is created here (not from the config) so the migration above can copy
             // its saved settings before WebView2 opens its storage.
-            let config = app.config().app.windows.iter().find(|w| w.label == "main").cloned();
-            if let Some(config) = config {
-                tauri::WebviewWindowBuilder::from_config(app, &config)?.build()?;
-            }
             let prefs = load_prefs(&handle);
+            let hidden = std::env::args().any(|a| a == HIDDEN_ARG);
+            // Started quietly at login: skip WebView2 entirely until the window is opened.
+            if !(hidden && prefs.free_memory_in_tray && prefs.run_in_background) {
+                ensure_main_window(&handle);
+            }
             register_for_notifications(&handle);
             let tray = build_tray(&handle)?;
             tray.set_visible(prefs.show_tray_icon)?;
@@ -1016,12 +1175,14 @@ pub fn run() {
             }
             *state.prefs.lock().unwrap() = prefs;
             *state.push_status.lock().unwrap() = "off".into();
-            if let Some(w) = handle.get_webview_window("main") {
-                let dark = w.theme().map(|t| t == tauri::Theme::Dark).unwrap_or(false);
-                style_titlebar(&w, dark);
-            }
             automation::start_scheduler(&handle);
-            if !std::env::args().any(|a| a == HIDDEN_ARG) {
+            let h = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = restore_accounts(&h).await {
+                    eprintln!("could not restore accounts: {e}");
+                }
+            });
+            if !hidden {
                 show_main_window(&handle);
             }
             Ok(())
@@ -1031,12 +1192,16 @@ pub fn run() {
                 let keep = window.app_handle().state::<AppState>().prefs.lock().unwrap().run_in_background;
                 if keep {
                     api.prevent_close();
-                    let _ = window.hide();
+                    hide_to_tray(window);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             restore_session,
+            save_eml,
+            save_pdf,
+            set_ui_busy,
+            take_pending_open,
             microsoft_sign_in,
             cancel_microsoft_sign_in,
             list_accounts,

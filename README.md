@@ -82,6 +82,12 @@ cargo run -p mail-core --example smoke
 - Offline: the folder list, the newest messages of each mailbox and the messages you've read (up to 400 per mailbox) are
   kept on this PC, so the app starts instantly and you can read mail without a connection (Settings › Viewing to turn off or clear)
 - Address suggestions while typing To/Cc/Bcc, from iCloud Contacts and people you've emailed (↑/↓ and Enter or Tab to pick)
+- Signatures: one per account and alias (Settings › Composing); it switches when you change the From address
+- Print (Ctrl+P), Save as PDF and Save as .eml: the ••• button above a message, or right-click it
+- Accessibility: screen reader labels throughout, F6 / Shift+F6 to move between panes, arrow keys in the mailbox list and menus,
+  Shift+F10 for a message's menu, focus kept inside dialogs, reduced motion and high-contrast support
+- Low memory in the background: a minute after the window goes to the tray its web view is closed (mail checks,
+  notifications and scheduled sends keep running); it opens again from the tray icon or a notification
 - Several accounts: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its
   own sidebar section, plus All Inboxes with everyone's mail together. Replies go out from the account the mail came to
 - Search (Ctrl+F): instant results from loaded mail, then a full search of the mailbox on iCloud (sender, recipients, subject, body)

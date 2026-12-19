@@ -12,7 +12,7 @@ const ACCOUNT_CMDS = new Set(["list_folders", "list_messages", "get_message", "s
   "search_messages", "related_messages", "attachment_data", "save_attachments", "open_attachment", "recent_headers",
   "delete_messages", "move_messages", "empty_trash", "queue_send", "save_draft", "delete_draft", "prefetch", "run_rules",
   "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "clear_offline_cache",
-  "contacts", "refresh_contacts", "sign_out"]);
+  "contacts", "refresh_contacts", "sign_out", "save_eml"]);
 
 const acctIndex = (email) => state.accounts.findIndex((a) => a.email.toLowerCase() === (email || "").toLowerCase());
 const encodeUid = (email, uid) => (acctIndex(email) + 1) * SHIFT + uid;
@@ -108,6 +108,7 @@ const DEFAULT_SETTINGS = {
   fromName: "",
   fromEmail: "",
   signature: "",
+  signatures: {},
   quoteReplies: true,
   undoSendDelay: "10",
   markRead: "open",
@@ -307,6 +308,7 @@ async function enterApp(saved) {
   loadSchedule();
   // Other accounts' Inboxes, for their badges and All Inboxes.
   for (const a of state.accounts) if (a.email !== state.acct) refreshOtherInbox(a.email);
+  openPendingMessage(); // the window was opened by clicking a notification
 }
 
 // ---------- folders ----------
@@ -353,6 +355,7 @@ function renderFolders() {
     }
     renderAccountFolders(nav);
   }
+  a11yFolders();
 }
 
 function renderAccountFolders(nav) {
@@ -591,6 +594,14 @@ function renderList() {
     const unread = r.members.some((m) => !m.seen);
     const row = el("div", "row" + (unread ? " unread" : "") + (isSelected(r.uid) ? " selected" : ""));
     row.dataset.uid = r.uid;
+    row.id = "row-" + r.uid;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(isSelected(r.uid)));
+    row.setAttribute("aria-label", [
+      unread ? "Unread" : "", r.members.some((m) => m.flagged) ? "Flagged" : "",
+      r.members.length > 1 ? `${r.members.length} messages from ${rowSenders(r)}` : `From ${displayName(latest.from)}`,
+      latest.subject || "(no subject)", shortDate(latest.date), latest._acct ? `to ${latest._acct}` : "",
+    ].filter(Boolean).join(", "));
     row.draggable = state.folder !== ALL; // mailboxes differ per account
     const top = el("div", "top");
     const fromEl = el("span", "from", r.members.length > 1 ? rowSenders(r) : displayName(latest.from));
@@ -619,6 +630,7 @@ function renderList() {
   else if (!p.messages.length) frag.append(el("div", "more", "No messages"));
   list.replaceChildren(frag);
   list.scrollTop = scroll;
+  syncActiveDescendant();
   if (searching) {
     const n = state.search.results.length;
     $("folder-count").textContent = state.search.label
@@ -756,7 +768,9 @@ function markSelectedRow() {
     const uid = Number(r.dataset.uid);
     r.classList.toggle("selected", isSelected(uid));
     r.classList.toggle("unread", !summary(uid)?.seen);
+    r.setAttribute("aria-selected", String(isSelected(uid)));
   }
+  syncActiveDescendant();
   $("list").querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
 }
 
@@ -1311,10 +1325,12 @@ function askConfirm(title, body, okLabel) {
     $("confirm-title").textContent = title;
     $("confirm-body").textContent = body;
     $("confirm-ok").textContent = okLabel;
+    rememberFocus();
     dlg.classList.remove("hidden");
     $("confirm-ok").focus();
     const done = (v) => {
       dlg.classList.add("hidden");
+      restoreFocus();
       $("confirm-ok").onclick = $("confirm-cancel").onclick = dlg.onkeydown = dlg.onclick = null;
       resolve(v);
     };
@@ -1398,6 +1414,11 @@ $("list").addEventListener("contextmenu", (ev) => {
       { label: "Reply", icon: '<path d="M10 6 4 12l6 6M4 12h10a6 6 0 0 1 6 6"/>', action: () => whenLoaded(uid, () => reply(false)) },
       { label: "Reply All", icon: '<path d="M12 6 6 12l6 6M8 6 2 12l6 6M6 12h8a6 6 0 0 1 6 6"/>', action: () => whenLoaded(uid, () => reply(true)) },
       { label: "Forward", icon: '<path d="M14 6l6 6-6 6M20 12H10a6 6 0 0 0-6 6"/>', action: () => whenLoaded(uid, forward) },
+      { label: "Print…", icon: ICON_PRINT, action: () => whenLoaded(uid, printMessage) },
+      { label: "Save as", icon: ICON_SAVE, submenu: [
+        { label: "PDF", icon: ICON_PDF, action: () => whenLoaded(uid, saveMessagePdf) },
+        { label: ".eml (original message)", icon: ICON_SAVE, action: () => whenLoaded(uid, saveMessageEml) },
+      ] },
       { sep: true },
     );
   }
@@ -1476,9 +1497,23 @@ function textToHtml(t) {
   return escapeHtml(t || "").replace(/\r?\n/g, "<br>");
 }
 
+/** The signature for a From address: its own one if set, else the default. */
+function signatureFor(addr) {
+  const own = (settings.signatures || {})[(addr || "").toLowerCase()];
+  return (own && own.trim() ? own : settings.signature || "").trim();
+}
+
+/** A placeholder that applySignature() fills for the chosen From address. */
 function signatureBlock() {
-  const sig = settings.signature.trim();
-  return sig ? `<div><br></div><div class="signature">${textToHtml(sig)}</div>` : "";
+  return `<div class="signature" data-auto="1"></div>`;
+}
+
+/** Puts the signature of the current From address into the message (and swaps it when From changes). */
+function applySignature() {
+  const box = editor.querySelector(".signature[data-auto]");
+  if (!box) return;
+  const sig = signatureFor($("c-from").value || composeCtx.account || state.account?.email);
+  box.innerHTML = sig ? `<div><br></div>${textToHtml(sig)}` : "";
 }
 
 function quote(m) {
@@ -1551,7 +1586,92 @@ document.querySelector(".reader-toolbar").addEventListener("click", (ev) => {
   else if (a === "reply") reply(false);
   else if (a === "replyAll") reply(true);
   else if (a === "forward") forward();
+  else if (a === "more") {
+    const r = ev.target.closest("[data-action]").getBoundingClientRect();
+    showMenu(messageMoreItems(), r.right - 200, r.bottom + 4);
+  }
 });
+
+// ---------- print, Save as PDF, Save as .eml ----------
+
+const ICON_PRINT = '<path d="M7 9V4h10v5M7 17H5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-2M7 14h10v6H7z"/>';
+const ICON_PDF = '<path d="M7 3h7l5 5v13H7zM14 3v5h5M10 16h6M10 12h6"/>';
+const ICON_SAVE = '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/>';
+
+function messageMoreItems() {
+  const has = !!state.current;
+  if (!has) return [];
+  return [
+    { label: "Print…", icon: ICON_PRINT, action: printMessage },
+    { label: "Save as PDF", icon: ICON_PDF, action: saveMessagePdf },
+    { label: "Save as .eml", icon: ICON_SAVE, action: saveMessageEml },
+  ];
+}
+
+/** Builds the print layout of the open message: a header and its body (styles kept apart in a shadow root). */
+function buildPrintLayout(m) {
+  const root = $("print-root");
+  root.replaceChildren();
+  const head = el("div", "print-head");
+  head.append(el("h1", null, m.subject || "(no subject)"));
+  const rows = [["From", m.from], ["To", m.to.join(", ")], ...(m.cc.length ? [["Cc", m.cc.join(", ")]] : []), ["Date", longDate(m.date)]];
+  if (m.attachments.length) rows.push(["Attachments", m.attachments.map((a) => a.filename).join(", ")]);
+  const dl = el("dl");
+  for (const [k, v] of rows) dl.append(el("dt", null, k), el("dd", null, v));
+  head.append(dl);
+  const body = el("div", "print-body");
+  const shadow = body.attachShadow({ mode: "open" });
+  const sender = emailOf(m.from);
+  const allowRemote = settings.loadRemoteImages || (!!sender && (settings.imageSenders || []).includes(sender)) || state.allowImagesFor === `${m.folder}:${m.uid}`;
+  let html = m.html && settings.blockTrackers ? stripTrackers(m.html).html : m.html;
+  if (html && !allowRemote) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("img").forEach((img) => { if (/^(https?:)?\/\//i.test(img.getAttribute("src") || "")) img.remove(); });
+    html = doc.body.innerHTML;
+  }
+  shadow.innerHTML = `<style>:host{display:block;font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:#000}img{max-width:100%;height:auto}pre{white-space:pre-wrap;font:inherit}table{max-width:100%}blockquote{border-left:3px solid #bbb;margin:0;padding-left:12px;color:#444}</style>` +
+    (html ?? `<pre>${escapeHtml(m.text || "")}</pre>`);
+  root.append(head, body);
+}
+
+function clearPrintLayout() { $("print-root").replaceChildren(); }
+
+function printMessage() {
+  const m = state.current;
+  if (!m) return;
+  buildPrintLayout(m);
+  addEventListener("afterprint", clearPrintLayout, { once: true });
+  // Let images inside the layout load before the print preview takes its snapshot.
+  setTimeout(() => print(), 150);
+}
+
+async function saveMessagePdf() {
+  const m = state.current;
+  if (!m) return;
+  buildPrintLayout(m);
+  toast("Saving PDF…", 10000);
+  try {
+    await new Promise((r) => setTimeout(r, 150));
+    const path = await rawInvoke("save_pdf", { subject: m.subject || "Message" });
+    toast.timer && clearTimeout(toast.timer); $("toast").classList.add("hidden");
+    actionToast(`Saved ${path.split(/[\\/]/).pop()} to Downloads`, "Show in folder", 6000, () => { hideActionToast(); invoke("reveal_saved", { path }).catch((e) => toast(String(e))); });
+  } catch (e) {
+    toast(String(e), 5000);
+  } finally {
+    clearPrintLayout();
+  }
+}
+
+async function saveMessageEml() {
+  const m = state.current;
+  if (!m) return;
+  try {
+    const path = await invoke("save_eml", { folder: m.folder, uid: m.uid, subject: m.subject || "Message" });
+    actionToast(`Saved ${path.split(/[\\/]/).pop()} to Downloads`, "Show in folder", 6000, () => { hideActionToast(); invoke("reveal_saved", { path }).catch((e) => toast(String(e))); });
+  } catch (e) {
+    toast(String(e), 5000);
+  }
+}
 
 $("btn-refresh").addEventListener("click", () => checkMail());
 $("btn-empty-trash").addEventListener("click", () => emptyTrash());
@@ -1585,11 +1705,14 @@ function openCompose(opts) {
   $("bcc-row").classList.toggle("hidden", !opts.bcc);
   $("compose-error").classList.add("hidden");
   $("link-row").classList.add("hidden");
+  rememberFocus();
   $("compose").classList.remove("hidden");
+  rawInvoke("set_ui_busy", { busy: true }).catch(() => {});
   composeCtx.attachments = opts.attachments ? opts.attachments.slice() : [];
   renderComposeAttachments();
   if (opts.attachSource && !opts.attachments) loadSourceAttachments(opts.attachSource);
   renderFromPicker(opts.from || opts.fromChoice || "", opts.fromExtra || []);
+  applySignature();
   if (opts.to) {
     editor.focus();
     placeCaretAtStart(editor);
@@ -1648,6 +1771,8 @@ async function saveDraft(quiet) {
 function hideCompose() {
   clearInterval(autosaveTimer);
   $("compose").classList.add("hidden");
+  rawInvoke("set_ui_busy", { busy: false }).catch(() => {});
+  restoreFocus();
 }
 
 /** Close keeps your work: anything changed is saved to Drafts. */
@@ -1871,6 +1996,7 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && document.querySelector(".ctx-menu")) { closeMenus(); return; }
   if ($("app").classList.contains("hidden") || ev.target.matches("input, textarea")) return;
   if (ev.ctrlKey && (ev.key === "a" || ev.key === "A")) { selectAll(); ev.preventDefault(); return; }
+  if (ev.ctrlKey && (ev.key === "p" || ev.key === "P")) { ev.preventDefault(); printMessage(); return; }
   if ((ev.ctrlKey && (ev.key === "f" || ev.key === "F")) || ev.key === "/") { $("search").focus(); $("search").select(); ev.preventDefault(); return; }
   if (ev.key === "?") { toggleShortcuts(); ev.preventDefault(); return; }
   if (ev.ctrlKey && /^[1-9]$/.test(ev.key)) {
@@ -1936,11 +2062,16 @@ function openSettings() {
   renderRules();
   renderVipSettings();
   renderAccountsSettings();
+  renderSignatureSettings();
+  rememberFocus();
   $("settings").classList.remove("hidden");
+  document.querySelector(".settings .tab.active")?.focus();
 }
 
 function closeSettings() {
+  if ($("settings").classList.contains("hidden")) return;
   $("settings").classList.add("hidden");
+  restoreFocus();
   if (state.current) renderMessage(state.current); // text size / images may have changed
 }
 
@@ -2047,9 +2178,15 @@ $("btn-sort").addEventListener("click", (ev) => {
 
 // ---------- clicking a notification opens the message ----------
 
-window.__TAURI__.event.listen("open-message", async (ev) => {
-  let { folder, uid, account } = ev.payload;
-  if (!$("compose").classList.contains("hidden")) return; // don't interrupt writing
+window.__TAURI__.event.listen("open-message", () => openPendingMessage());
+
+/** Opens the message a clicked notification points at (kept in Rust until the window takes it). */
+async function openPendingMessage() {
+  if (!state.account || !$("compose").classList.contains("hidden")) return; // don't interrupt writing
+  let t = null;
+  try { t = await rawInvoke("take_pending_open"); } catch {}
+  if (!t) return;
+  let { folder, uid, account } = t;
   if (state.search.query) clearSearch();
   if (state.folder === ALL && folder === "INBOX" && account) {
     folder = ALL;
@@ -2062,12 +2199,17 @@ window.__TAURI__.event.listen("open-message", async (ev) => {
   const row = state.rowOf.get(uid);
   if (row) openRow(row.uid); else openMessage(uid);
   $("list").querySelector(".row.selected")?.scrollIntoView({ block: "nearest" });
-});
+}
 
 
 // ---------- keyboard shortcut cheat sheet (?) ----------
 
-function toggleShortcuts() { $("shortcuts").classList.toggle("hidden"); }
+function toggleShortcuts() {
+  const opening = $("shortcuts").classList.contains("hidden");
+  if (opening) rememberFocus();
+  $("shortcuts").classList.toggle("hidden");
+  if (opening) $("shortcuts").querySelector(".modal-close")?.focus(); else restoreFocus();
+}
 $("shortcuts").addEventListener("click", (ev) => { if (ev.target.id === "shortcuts" || ev.target.closest(".modal-close")) toggleShortcuts(); });
 $("btn-shortcuts").addEventListener("click", () => { closeSettings(); toggleShortcuts(); });
 
@@ -2363,6 +2505,56 @@ function renderFromPicker(choice, extra) {
   sel.value = opts.includes((choice || "").toLowerCase()) ? choice.toLowerCase() : def;
   $("from-row").classList.toggle("hidden", opts.length < 2);
 }
+
+$("c-from").addEventListener("change", () => applySignature());
+
+// Settings › Composing: one signature per address ("" key = the default for all addresses).
+function signatureAddresses() {
+  const out = [];
+  const add = (e) => { e = (e || "").trim().toLowerCase(); if (e && !out.includes(e)) out.push(e); };
+  for (const a of state.accounts) add(a.email);
+  add(state.account?.email);
+  add(settings.fromEmail);
+  parseAliases().forEach(add);
+  return out;
+}
+
+function renderSignatureSettings() {
+  const sel = $("sig-addr");
+  const keep = sel.value;
+  sel.replaceChildren();
+  const def = el("option", null, "All addresses (default)");
+  def.value = "";
+  sel.append(def);
+  for (const e of signatureAddresses()) {
+    const o = el("option", null, e + ((settings.signatures || {})[e]?.trim() ? "  ✎" : ""));
+    o.value = e;
+    sel.append(o);
+  }
+  sel.value = [...sel.options].some((o) => o.value === keep) ? keep : "";
+  showSignatureText();
+}
+
+function showSignatureText() {
+  const a = $("sig-addr").value;
+  const t = $("sig-text");
+  t.value = a ? (settings.signatures || {})[a] || "" : settings.signature || "";
+  t.placeholder = a ? "Leave empty to use the default signature" : "Added to new messages, replies and forwards";
+  t.setAttribute("aria-label", a ? `Signature for ${a}` : "Default signature");
+}
+
+$("sig-addr").addEventListener("change", showSignatureText);
+$("sig-text").addEventListener("input", () => {
+  const a = $("sig-addr").value;
+  if (!a) settings.signature = $("sig-text").value;
+  else {
+    settings.signatures = { ...(settings.signatures || {}) };
+    if ($("sig-text").value.trim()) settings.signatures[a] = $("sig-text").value;
+    else delete settings.signatures[a];
+  }
+  saveSettings();
+});
+$("sig-text").addEventListener("change", renderSignatureSettings);
 
 function rememberFrom(addr) {
   addr = (addr || "").toLowerCase();
@@ -3050,5 +3242,224 @@ $("na-form").addEventListener("submit", async (ev) => {
     btn.disabled = false;
     $("na-cancel").classList.add("hidden");
     providerHelp();
+  }
+});
+
+
+// ---------- accessibility: labels, roles and keyboard navigation ----------
+
+/** Icon-only buttons get their tooltip as an accessible name; their drawings are hidden from screen readers. */
+function labelIconButtons(root = document) {
+  for (const b of root.querySelectorAll("button[title]:not([aria-label])")) {
+    if (!b.textContent.trim()) b.setAttribute("aria-label", b.title.replace(/\s*\([^)]*\)\s*$/, ""));
+  }
+  for (const svg of root.querySelectorAll("svg:not([aria-hidden])")) svg.setAttribute("aria-hidden", "true");
+}
+
+function syncActiveDescendant() {
+  const list = $("list");
+  const sel = list.querySelector(`.row[data-uid="${state.selected}"]`) || list.querySelector(".row.selected");
+  if (sel) list.setAttribute("aria-activedescendant", sel.id);
+  else list.removeAttribute("aria-activedescendant");
+}
+
+/** Mailboxes as a list box: one Tab stop, arrow keys move, Enter or Space opens. */
+function a11yFolders() {
+  const items = [...$("folders").querySelectorAll(".folder, .account-head")];
+  const active = items.find((i) => i.classList.contains("active")) || items[0];
+  for (const it of items) {
+    it.setAttribute("role", "option");
+    it.tabIndex = it === active ? 0 : -1;
+    it.setAttribute("aria-selected", String(it.classList.contains("active")));
+    const name = it.querySelector(".name")?.textContent || "";
+    const badge = it.querySelector(".badge")?.textContent;
+    it.setAttribute("aria-label", it.classList.contains("account-head") ? `Account ${name}` : badge ? `${name}, ${badge} ${it.classList.contains("smart") ? "" : "unread"}`.trim() : name);
+  }
+}
+
+$("folders").addEventListener("keydown", (ev) => {
+  const items = [...$("folders").querySelectorAll(".folder, .account-head")];
+  const i = items.indexOf(document.activeElement);
+  if (i < 0) return;
+  let next = null;
+  if (ev.key === "ArrowDown") next = items[Math.min(items.length - 1, i + 1)];
+  else if (ev.key === "ArrowUp") next = items[Math.max(0, i - 1)];
+  else if (ev.key === "Home") next = items[0];
+  else if (ev.key === "End") next = items.at(-1);
+  else if (ev.key === "Enter" || ev.key === " ") {
+    ev.preventDefault();
+    const label = items[i].getAttribute("aria-label");
+    items[i].click();
+    // The list is rebuilt: keep focus on the same mailbox.
+    requestAnimationFrame(() => [...$("folders").querySelectorAll("[role=option]")].find((x) => x.getAttribute("aria-label") === label)?.focus());
+    return;
+  }
+  if (next) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    items.forEach((x) => (x.tabIndex = -1));
+    next.tabIndex = 0;
+    next.focus();
+  }
+});
+
+/** F6 / Shift+F6 move between the mailboxes, the message list and the reading pane (as in Outlook). */
+function cyclePanes(back) {
+  const panes = [
+    () => $("folders").querySelector("[tabindex='0']") || $("folders").querySelector("[role=option]"),
+    () => $("list"),
+    () => $("reader").querySelector("iframe, button, [tabindex]") || document.querySelector(".reader-toolbar button"),
+  ];
+  const at = document.activeElement;
+  let cur = at?.closest(".sidebar") ? 0 : at?.closest(".list-pane") ? 1 : at?.closest(".reader-pane") ? 2 : -1;
+  for (let n = 0; n < 3; n++) {
+    cur = (cur + (back ? 2 : 1) + 3) % 3;
+    const target = panes[cur]();
+    if (target && target.offsetParent !== null) { target.focus(); return; }
+  }
+}
+
+/** Shift+F10 or the menu key opens the right-click menu of the selected message. */
+function openRowMenuFromKeyboard() {
+  const row = $("list").querySelector(".row.selected");
+  if (!row) return;
+  const r = row.getBoundingClientRect();
+  row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: r.left + 40, clientY: r.bottom - 4 }));
+}
+
+// Menus: arrow keys, Home/End, Escape, Right/Left for submenus; focus goes to the first item.
+const menuObserver = new MutationObserver((records) => {
+  for (const rec of records) for (const n of rec.addedNodes) {
+    if (!(n instanceof HTMLElement) || !n.classList.contains("ctx-menu")) continue;
+    n.querySelectorAll(".ctx-item").forEach((b) => {
+      b.setAttribute("role", "menuitem");
+      if (b.classList.contains("has-sub")) b.setAttribute("aria-haspopup", "menu");
+    });
+    labelIconButtons(n);
+    if (menuFocusWanted || n.classList.contains("sub")) n.querySelector(".ctx-item")?.focus({ preventScroll: true });
+  }
+});
+menuObserver.observe(document.body, { childList: true });
+let menuFocusWanted = false;
+document.addEventListener("keydown", () => { menuFocusWanted = true; }, true);
+document.addEventListener("pointerdown", () => { menuFocusWanted = false; }, true);
+
+document.addEventListener("keydown", (ev) => {
+  const menu = document.activeElement?.closest?.(".ctx-menu");
+  if (!menu) return;
+  const items = [...menu.querySelectorAll(".ctx-item")];
+  const i = items.indexOf(document.activeElement);
+  const go = (j) => { ev.preventDefault(); ev.stopPropagation(); items[(j + items.length) % items.length]?.focus(); };
+  if (ev.key === "ArrowDown") go(i + 1);
+  else if (ev.key === "ArrowUp") go(i - 1);
+  else if (ev.key === "Home") go(0);
+  else if (ev.key === "End") go(items.length - 1);
+  else if (ev.key === "ArrowRight" && document.activeElement.classList.contains("has-sub")) { ev.preventDefault(); ev.stopPropagation(); document.activeElement.click(); }
+  else if ((ev.key === "ArrowLeft" || ev.key === "Escape") && menu.classList.contains("sub")) {
+    ev.preventDefault(); ev.stopPropagation();
+    menu.remove();
+    document.querySelector(".ctx-item.open")?.focus();
+  } else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeMenus(); restoreMenuFocus(); }
+  else if (ev.key === "Tab") { ev.preventDefault(); closeMenus(); restoreMenuFocus(); }
+}, true);
+
+let focusBeforeMenu = null;
+document.addEventListener("focusin", (ev) => { if (!ev.target.closest(".ctx-menu")) focusBeforeMenu = ev.target; });
+function restoreMenuFocus() { if (focusBeforeMenu?.isConnected) focusBeforeMenu.focus(); }
+
+// Dialogs: remember where focus was, keep Tab inside the open dialog, and go back on close.
+const focusStack = [];
+function rememberFocus() { focusStack.push(document.activeElement); }
+function restoreFocus() {
+  const elm = focusStack.pop();
+  if (elm?.isConnected && elm.offsetParent !== null) elm.focus({ preventScroll: true });
+}
+
+function openDialogEl() {
+  for (const id of ["confirm", "when", "shortcuts", "settings", "compose"]) {
+    const d = $(id);
+    if (d && !d.classList.contains("hidden")) return d;
+  }
+  return null;
+}
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Tab") return;
+  const d = openDialogEl();
+  if (!d) return;
+  const focusables = [...d.querySelectorAll('button, [href], input, select, textarea, iframe, [contenteditable="true"], [tabindex]:not([tabindex="-1"])')]
+    .filter((x) => !x.disabled && x.offsetParent !== null && !x.closest(".hidden"));
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables.at(-1);
+  if (!d.contains(document.activeElement)) { ev.preventDefault(); first.focus(); }
+  else if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+});
+
+// Panes, dialogs and live regions get their roles and names.
+(function setUpAccessibility() {
+  const set = (sel, attrs) => { const e = typeof sel === "string" ? document.querySelector(sel) : sel; if (e) for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); };
+  set(".sidebar", { "aria-label": "Mailboxes" });
+  set("#folders", { role: "listbox", "aria-label": "Mailboxes" });
+  set(".list-pane", { "aria-label": "Message list" });
+  set("#list", { role: "listbox", "aria-label": "Messages", "aria-multiselectable": "true" });
+  set(".reader-pane", { "aria-label": "Reading pane" });
+  set(".reader-toolbar", { role: "toolbar", "aria-label": "Message actions" });
+  set("#reader", { role: "region", "aria-label": "Message", "aria-live": "off" });
+  set("#compose .compose", { role: "dialog", "aria-modal": "true", "aria-labelledby": "compose-title" });
+  set("#settings .settings", { role: "dialog", "aria-modal": "true", "aria-label": "Settings" });
+  set(".settings-nav", { role: "tablist", "aria-orientation": "vertical", "aria-label": "Settings sections" });
+  for (const t of document.querySelectorAll(".settings .tab")) {
+    t.setAttribute("role", "tab");
+    t.setAttribute("aria-selected", String(t.classList.contains("active")));
+  }
+  set("#toast", { role: "status", "aria-live": "polite" });
+  set("#action-toast", { role: "status", "aria-live": "polite" });
+  set("#offline-bar", { role: "status" });
+  set("#search", { "aria-label": "Search mail" });
+  set("#c-to", { "aria-label": "To" });
+  set("#c-cc", { "aria-label": "Cc" });
+  set("#c-bcc", { "aria-label": "Bcc" });
+  set("#c-subject", { "aria-label": "Subject" });
+  set("#c-editor", { role: "textbox", "aria-multiline": "true", "aria-label": "Message" });
+  labelIconButtons();
+  // Buttons added later (rules, attachments, compose tools) get labels too.
+  let pending = false;
+  new MutationObserver(() => {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => { pending = false; labelIconButtons(); });
+  }).observe(document.body, { childList: true, subtree: true });
+})();
+
+// Settings tabs: arrow keys move between sections; the selected one is announced.
+document.querySelector(".settings-nav").addEventListener("keydown", (ev) => {
+  const tabs = [...document.querySelectorAll(".settings .tab")];
+  const i = tabs.indexOf(document.activeElement);
+  if (i < 0 || !["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
+  ev.preventDefault();
+  const j = ev.key === "Home" ? 0 : ev.key === "End" ? tabs.length - 1 : (i + (ev.key === "ArrowDown" ? 1 : -1) + tabs.length) % tabs.length;
+  tabs[j].click();
+  tabs[j].focus();
+});
+document.querySelector(".settings-nav").addEventListener("click", () =>
+  requestAnimationFrame(() => document.querySelectorAll(".settings .tab").forEach((t) => t.setAttribute("aria-selected", String(t.classList.contains("active"))))));
+
+// Message bodies get a title, so screen readers say what the frame is.
+new MutationObserver(() => {
+  for (const f of document.querySelectorAll("iframe.body-frame:not([title])")) f.title = "Message body";
+}).observe($("reader"), { childList: true, subtree: true });
+
+// Global keys for panes and menus (kept apart from the single-letter shortcuts).
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "F6") {
+    if (openDialogEl()) return;
+    ev.preventDefault();
+    cyclePanes(ev.shiftKey);
+  } else if ((ev.key === "F10" && ev.shiftKey) || ev.key === "ContextMenu") {
+    if (openDialogEl() || !document.activeElement?.closest?.(".list-pane")) return;
+    ev.preventDefault();
+    openRowMenuFromKeyboard();
   }
 });

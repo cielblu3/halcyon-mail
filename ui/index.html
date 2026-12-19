@@ -90,6 +90,9 @@
         <button class="icon-btn" data-action="forward" title="Forward (F)">
           <svg viewBox="0 0 24 24"><path d="M14 6l6 6-6 6M20 12H10a6 6 0 0 0-6 6"/></svg>
         </button>
+        <button class="icon-btn" data-action="more" title="More: Print, Save as PDF or .eml" aria-haspopup="menu">
+          <svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18" cy="12" r="1.2" fill="currentColor"/></svg>
+        </button>
       </header>
       <div id="reader" class="reader">
         <div class="empty">No message selected</div>
@@ -205,6 +208,8 @@
           <div class="group">
             <label class="setting"><span>Keep running in the background when the window is closed</span>
               <input type="checkbox" class="switch" data-pref="run_in_background" /></label>
+            <label class="setting"><span>Use less memory in the background<small class="muted block">Closes the window's web view a minute after it goes to the tray. New mail, notifications and scheduled sends keep working.</small></span>
+              <input type="checkbox" class="switch" data-pref="free_memory_in_tray" /></label>
             <label class="setting"><span>Show icon in the system tray</span>
               <input type="checkbox" class="switch" data-pref="show_tray_icon" /></label>
             <label class="setting"><span>Start Halcyon Mail when Windows starts</span>
@@ -257,8 +262,10 @@
         <section class="pane hidden" data-pane="composing">
           <h3>Composing</h3>
           <div class="group">
-            <label class="setting column"><span>Signature</span>
-              <textarea data-key="signature" rows="5" placeholder="Added to new messages, replies and forwards"></textarea></label>
+            <label class="setting"><span>Signature for</span><select id="sig-addr"></select></label>
+            <label class="setting column"><span class="visually-hidden">Signature text</span>
+              <textarea id="sig-text" rows="5"></textarea></label>
+            <p class="hint inset">Each account and alias can have its own signature. It changes when you pick another From address.</p>
             <label class="setting"><span>Undo Send delay</span>
               <select data-key="undoSendDelay">
                 <option value="0">Off</option>
@@ -347,6 +354,9 @@
           <div class="sc"><span class="keys"><kbd>Ctrl+1</kbd> … <kbd>9</kbd></span><span>Go to mailbox 1 to 9</span></div>
           <div class="sc"><span class="keys"><kbd>Ctrl+F</kbd> or  / </span><span>Search</span></div>
           <div class="sc"><span class="keys"><kbd>F5</kbd></span><span>Check for new mail</span></div>
+          <div class="sc"><span class="keys"><kbd>F6</kbd> / <kbd>Shift+F6</kbd></span><span>Move between mailboxes, messages and the reading pane</span></div>
+          <div class="sc"><span class="keys"><kbd>Shift+F10</kbd></span><span>Menu for the selected message</span></div>
+          <div class="sc"><span class="keys"><kbd>Ctrl+P</kbd></span><span>Print</span></div>
         </section>
         <section><h4>Messages</h4>
           <div class="sc"><span class="keys"><kbd>N</kbd></span><span>New message</span></div>
@@ -408,5 +418,6 @@
   <div id="drag-ghost" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7l9 6 9-6M4 5h16v14H4z"/></svg><span></span><b></b></div>
   <div id="action-toast" class="toast action hidden"><span id="action-text"></span><button id="action-btn" class="toast-btn"></button></div>
   <script src="app.js"></script>
+  <div id="print-root" aria-hidden="true"></div>
 </body>
 </html>
