@@ -59,11 +59,14 @@ struct Prefs {
     dnd_enabled: bool,
     dnd_start: String,
     dnd_end: String,
+    /// The newest app version whose What's New was shown. Kept here, on disk, rather than
+    /// only in WebView2's storage, which can lose a write if the app closes right away.
+    last_version: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, free_memory_in_tray: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into() }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, free_memory_in_tray: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new() }
     }
 }
 

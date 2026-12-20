@@ -4055,6 +4055,7 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.21.2", ["Fixed: What's New kept popping up when you opened the app. It now shows once for each new version"]],
   ["0.21.0", ["Contacts: your iCloud contacts, searchable, with letter headings. Add, change and delete contacts; they sync with your iPhone and Mac",
     "Emails, phone numbers, addresses, birthday and notes, with Home, Work and Mobile labels",
     "Right-click a sender's name in a message › Add Sender to Contacts",
@@ -4117,16 +4118,29 @@ document.addEventListener("click", (ev) => { const b = ev.target.closest("[data-
 /** After sign-in: a one-time welcome for new users, or What's New after an update. */
 async function greetAfterSignIn() {
   await loadAppInfo();
-  const seen = localStorage.getItem("halcyon.lastVersion");
+  const stored = [prefs.last_version, localStorage.getItem("halcyon.lastVersion")].filter(Boolean);
+  const seen = stored.reduce((a, b) => (newerVersion(b, a) ? b : a), stored[0] || "");
   if (!localStorage.getItem("halcyon.welcomed")) {
     localStorage.setItem("halcyon.welcomed", "1");
     rememberFocus();
     $("welcome").classList.remove("hidden");
     $("welcome-ok").focus();
-  } else if (appVersion && seen && seen !== appVersion && RELEASE_NOTES.some(([v]) => v === appVersion)) {
+  } else if (appVersion && seen && newerVersion(appVersion, seen) && RELEASE_NOTES.some(([v]) => v === appVersion)) {
     showWhatsNew();
   }
-  if (appVersion) localStorage.setItem("halcyon.lastVersion", appVersion);
+  // Remember the newest version seen. Opening an older copy (an installed one next to
+  // the standalone .exe, say) must not make the newer one show What's New again.
+  if (appVersion && (!seen || newerVersion(appVersion, seen))) {
+    localStorage.setItem("halcyon.lastVersion", appVersion);
+    try { prefs = await invoke("set_prefs", { prefs: { ...prefs, last_version: appVersion } }); } catch (e) { console.warn(e); }
+  } else if (seen && prefs.last_version !== seen) {
+    try { prefs = await invoke("set_prefs", { prefs: { ...prefs, last_version: seen } }); } catch (e) { console.warn(e); }
+  }
+}
+function newerVersion(a, b) {
+  const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0), pb = String(b).split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
 }
 const closeWelcome = () => { $("welcome").classList.add("hidden"); restoreFocus(); };
 $("welcome-ok").addEventListener("click", closeWelcome);
