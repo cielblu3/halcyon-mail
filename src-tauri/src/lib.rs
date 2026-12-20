@@ -60,11 +60,13 @@ struct Prefs {
     /// The newest app version whose What's New was shown. Kept here, on disk, rather than
     /// only in WebView2's storage, which can lose a write if the app closes right away.
     last_version: String,
+    /// The welcome dialog was shown (kept on disk for the same reason as last_version).
+    welcomed: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new() }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new(), welcomed: false }
     }
 }
 
@@ -107,6 +109,23 @@ fn config_file(app: &AppHandle, name: &str) -> CmdResult<PathBuf> {
     let dir = app.path().app_config_dir().map_err(err)?;
     std::fs::create_dir_all(&dir).map_err(err)?;
     Ok(dir.join(name))
+}
+
+/// The window's own settings (look, panel sizes, signatures...). WebView2's storage keeps
+/// a copy too, but it can lose recent changes when the app closes, so this file is the
+/// one that counts.
+#[tauri::command]
+fn get_ui_settings(app: AppHandle) -> Option<serde_json::Value> {
+    let path = config_file(&app, "ui-settings.json").ok()?;
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+#[tauri::command]
+fn set_ui_settings(app: AppHandle, settings: serde_json::Value) -> CmdResult<()> {
+    let path = config_file(&app, "ui-settings.json")?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&settings).map_err(err)?).map_err(err)?;
+    std::fs::rename(&tmp, &path).map_err(err)
 }
 
 fn load_prefs(app: &AppHandle) -> Prefs {
@@ -1501,6 +1520,8 @@ pub fn run() {
             delete_draft,
             get_prefs,
             set_prefs,
+            get_ui_settings,
+            set_ui_settings,
             get_push_status,
             set_unread_count,
             open_link,

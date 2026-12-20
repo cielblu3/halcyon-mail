@@ -126,10 +126,19 @@ const DEFAULT_SETTINGS = {
 
 let settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem("halcyon.settings") || localStorage.getItem("cirrus.settings") || "{}") };
 
+let settingsDiskTimer = null;
 function saveSettings() {
   localStorage.setItem("halcyon.settings", JSON.stringify(settings));
+  // The file copy is the one that survives: WebView2 can drop recent storage writes on exit.
+  clearTimeout(settingsDiskTimer);
+  settingsDiskTimer = setTimeout(saveSettingsToDisk, 250);
   applySettings();
 }
+function saveSettingsToDisk() {
+  clearTimeout(settingsDiskTimer);
+  return invoke("set_ui_settings", { settings }).catch((e) => console.warn(e));
+}
+window.addEventListener("beforeunload", () => { if (settingsDiskTimer) saveSettingsToDisk(); });
 
 const darkQuery = matchMedia("(prefers-color-scheme: dark)");
 
@@ -151,7 +160,18 @@ darkQuery.addEventListener("change", applySettings);
 let prefs = { notifications: true, notification_sound: true, run_in_background: true, show_tray_icon: true, start_with_windows: false };
 
 async function loadPrefs() {
-  try { prefs = await invoke("get_prefs"); } catch (e) { console.warn(e); }
+  try { prefs = (await invoke("get_prefs")) || prefs; } catch (e) { console.warn(e); }
+  try {
+    const saved = await invoke("get_ui_settings");
+    if (saved && typeof saved === "object") {
+      settings = { ...DEFAULT_SETTINGS, ...settings, ...saved };
+      localStorage.setItem("halcyon.settings", JSON.stringify(settings));
+      applyPaneSizes();
+      applySettings();
+    } else {
+      saveSettingsToDisk(); // first run of this version: keep what the window had
+    }
+  } catch (e) { console.warn(e); }
 }
 
 async function savePref(key, value) {
@@ -4065,6 +4085,7 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.24.1", ["Fixed: panel sizes, the Welcome dialog and other settings could be forgotten when the app closed. They are now also saved to a file on your PC"]],
   ["0.24.0", ["What's New no longer pops up by itself; find it under Settings › About",
     "Removed the \"Use less memory in the background\" option: the window now stays ready in the background",
     "Calendar and Contacts use a + button for new events and contacts",
@@ -4139,8 +4160,13 @@ async function greetAfterSignIn() {
   await loadAppInfo();
   const stored = [prefs.last_version, localStorage.getItem("halcyon.lastVersion")].filter(Boolean);
   const seen = stored.reduce((a, b) => (newerVersion(b, a) ? b : a), stored[0] || "");
-  if (!localStorage.getItem("halcyon.welcomed")) {
+  // Anyone with a saved version number has used the app before, so has seen the welcome.
+  const welcomed = prefs.welcomed || !!prefs.last_version || !!localStorage.getItem("halcyon.welcomed");
+  if (!welcomed || !prefs.welcomed) {
     localStorage.setItem("halcyon.welcomed", "1");
+    try { prefs = (await invoke("set_prefs", { prefs: { ...prefs, welcomed: true } })) || prefs; } catch (e) { console.warn(e); }
+  }
+  if (!welcomed) {
     rememberFocus();
     $("welcome").classList.remove("hidden");
     $("welcome-ok").focus();
@@ -4150,9 +4176,9 @@ async function greetAfterSignIn() {
   // the standalone .exe, say) must not make the newer one show What's New again.
   if (appVersion && (!seen || newerVersion(appVersion, seen))) {
     localStorage.setItem("halcyon.lastVersion", appVersion);
-    try { prefs = await invoke("set_prefs", { prefs: { ...prefs, last_version: appVersion } }); } catch (e) { console.warn(e); }
+    try { prefs = (await invoke("set_prefs", { prefs: { ...prefs, last_version: appVersion } })) || prefs; } catch (e) { console.warn(e); }
   } else if (seen && prefs.last_version !== seen) {
-    try { prefs = await invoke("set_prefs", { prefs: { ...prefs, last_version: seen } }); } catch (e) { console.warn(e); }
+    try { prefs = (await invoke("set_prefs", { prefs: { ...prefs, last_version: seen } })) || prefs; } catch (e) { console.warn(e); }
   }
 }
 function newerVersion(a, b) {
