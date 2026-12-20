@@ -1,17 +1,47 @@
 # Halcyon Mail
 
-A fast, lightweight mail client for Windows, made for iCloud Mail (Gmail, Outlook.com, Yahoo, Fastmail and other IMAP accounts work too), written in Rust with [Tauri 2](https://tauri.app).
+A fast, good-looking mail client for Windows, made for iCloud, with Mail, Calendar and Contacts in one window. It is written in Rust with [Tauri 2](https://tauri.app). Gmail, Outlook.com, Yahoo, Fastmail and any other IMAP account work too.
 
-**Download:** get `Halcyon Mail.exe` (portable) or the installer from the [latest release](https://github.com/cielblu3/halcyon-mail/releases/latest).
-The builds are not code-signed yet, so Windows SmartScreen may ask you to confirm ("More info" › "Run anyway").
+**[Download the latest release](https://github.com/cielblu3/halcyon-mail/releases/latest)**: get the installer, or `Halcyon Mail.exe` if you want the portable app. It needs Windows 10 or 11.
+The builds are not code-signed yet, so Windows SmartScreen may ask you to confirm. Click "More info", then "Run anyway".
 
-![Reading a message](docs/reading.png)
+![Halcyon Mail](docs/reading.png)
 
 Halcyon Mail is an independent project. It is not made by, affiliated with, or endorsed by Apple. iCloud is a trademark of Apple Inc.
 
-- `crates/mail-core`: all the mail logic (IMAP, SMTP, Credential Manager). Pure Rust, no UI.
-- `src-tauri`: the desktop app. Exposes mail-core to the UI as Tauri commands.
-- `ui`: the interface (plain HTML/CSS/JS, no framework, no build step).
+## Highlights
+
+**Mail**
+- Several accounts, with an All Inboxes view: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server.
+- New mail arrives instantly (IMAP push) with Windows notifications. Click a notification to open that message.
+- Conversations show your replies from Sent alongside the rest of the thread. You can pin, flag, mark VIPs, snooze, mute or move a message to Junk, and unsubscribe from newsletters in one click.
+- A rich editor with signatures (one per address), templates and quick replies. You can schedule a send, undo a send, set follow-up reminders, and send while offline (it waits in the Outbox).
+- Search everything, including mail saved on your PC when you're offline. Sort and filter your mail, and set up rules that sort it for you.
+- Create, rename and delete folders. Drag messages onto a folder, or select many at once.
+- Remote images are blocked and trackers removed until you allow them.
+
+**Calendar and Contacts (iCloud)**
+- Day, week and month views. Add, change and delete events, and show or hide each calendar.
+- Meeting invitations in your mail get Accept, Maybe and Decline buttons, and your answer goes back to the organizer.
+- Contacts with emails, phones, addresses, birthday and notes. Changes sync with your iPhone and Mac.
+
+**Made for Windows**
+- Windows 11 Mica backdrop, native title bar with Snap Layouts, and light or dark mode with accent colors.
+- Smooth motion throughout: the section switch, the folder highlight and the message list all animate. Animations follow Windows' reduce-motion setting.
+- Press Ctrl+K and type a command. The taskbar shows an unread badge, and the jump list has quick links. The app can start with Windows and run in the tray.
+- Fast with large mailboxes. It uses little memory when hidden, and its offline cache means it starts instantly.
+- Accessible: screen reader labels, full keyboard control (press ? for every shortcut), and high-contrast support.
+- Print messages, save them as PDF or .eml, and preview attachments inside the app.
+
+## Screenshots
+
+| Dark mode | Calendar |
+|---|---|
+| ![Dark mode](docs/dark.png) | ![Calendar](docs/calendar.png) |
+| **Contacts** | **Ctrl+K command palette** |
+| ![Contacts](docs/contacts.png) | ![Command palette](docs/palette.png) |
+| **Writing a message** | |
+| ![Compose](docs/compose.png) | |
 
 ## User guide
 
@@ -58,13 +88,35 @@ iCloud won't accept your Apple ID password from third-party apps. Create an app-
 
 Two-factor authentication must be on for your Apple ID.
 
-## Requirements (Windows)
+## Privacy
+
+- Passwords and sign-in tokens are kept in Windows Credential Manager, never in files.
+- Halcyon Mail talks only to your mail provider (and Microsoft's sign-in page for Outlook.com). There are no analytics, no telemetry and no servers of its own.
+- Remote images and tracking pixels are blocked until you allow them, once or always for a sender.
+
+## Server settings used (iCloud)
+
+| | Host | Port | Security |
+|---|---|---|---|
+| IMAP | imap.mail.me.com | 993 | TLS |
+| SMTP | smtp.mail.me.com | 587 | STARTTLS |
+| Calendar | caldav.icloud.com | 443 | HTTPS |
+| Contacts | contacts.icloud.com | 443 | HTTPS |
+
+## For developers
+
+The project has three parts:
+- `crates/mail-core`: all the mail, calendar and contacts logic (IMAP, SMTP, CalDAV, CardDAV, iCalendar, vCard, Credential Manager). It's pure Rust with no UI.
+- `src-tauri`: the desktop app. It exposes mail-core to the UI as Tauri commands, and handles notifications, the tray, scheduling and the offline cache.
+- `ui`: the interface, in plain HTML, CSS and JS. There's no framework and no build step.
+
+### Requirements (Windows)
 
 - Rust 1.92 or newer (`rustup update stable`)
 - Microsoft C++ Build Tools ("Desktop development with C++")
 - WebView2 runtime (already included in Windows 10/11)
 
-## Run it
+### Run it
 
 ```powershell
 cargo run -p halcyon-mail             # debug build
@@ -81,7 +133,7 @@ cargo tauri build --bundles nsis
 
 The app is `target\release\halcyon-mail.exe`; the installer is in `target\release\bundle\nsis`.
 
-## Test the connection without the UI
+### Test the connection without the UI
 
 ```powershell
 $env:ICLOUD_EMAIL="name@icloud.com"
@@ -89,86 +141,9 @@ $env:ICLOUD_APP_PASSWORD="xxxx-xxxx-xxxx-xxxx"
 cargo run -p mail-core --example smoke
 ```
 
-## What works (MVP)
-
-- Sign in once; the password is kept in Windows Credential Manager
-- All mailboxes, with iCloud's Sent / Trash / Junk / Archive recognised
-- Inbox list, newest first, loads more as you scroll; checks for new mail every minute
-- Reading HTML mail with its original styling and embedded pictures. Scripts are always removed;
-  remote images (which can track you) are off until you click "Load images" or turn them on in Settings
-- Reply, Reply All, Forward, New message with a formatting toolbar (fonts, sizes, bold/italic/underline/strike,
-  colours, highlight, lists, indent, alignment, quote, links, divider, clear formatting, undo/redo).
-  Sent as HTML with a plain-text copy, with proper threading headers. Sent mail is saved to iCloud's Sent mailbox
-- Drafts: saved to iCloud's Drafts mailbox (Ctrl+S, auto-save every 20 seconds, and on Close); open a draft and click Edit Draft
-- Undo Send: choose a delay (off, 5 to 60 seconds) in Settings › Composing
-- Resizable panels: drag the lines between the sidebar, list and reading pane (double-click to reset); sizes are remembered
-- Privacy: remote images are blocked until you allow them (once, or always for a sender), and tracking pixels are quietly removed
-- Keyboard: press ? for the full list of shortcuts
-- Attachments: preview pictures, PDFs and text files inside the app, open them, save one or Save All to Downloads;
-  attach files with the paperclip or by dragging them onto the message (forwarding keeps the attachments)
-- From: pick which address to send from, including Hide My Email addresses and aliases (add them in Settings › Account)
-- VIPs: right-click a message › Add Sender to VIPs. VIP mail gets a star and its own VIPs mailbox;
-  you can choose to be notified only about VIP mail (Settings › VIPs & Rules)
-- Snooze (right-click, or Z): hides a message in a "Snoozed" mailbox and brings it back to the Inbox, unread, at the time you pick
-- Send Later: the arrow next to Send. Scheduled messages are listed under Scheduled, where you can send now, edit or cancel them.
-  The app has to be running (it can sit in the tray) at the scheduled time
-- Rules (Settings › VIPs & Rules): if From/To/Subject contains some text, move the message, mark it read, or flag it.
-  They run on new Inbox mail, also in the background, and "Run on Inbox Now" applies them to existing mail
-- Offline: the folder list, the newest messages of each mailbox and the messages you've read (up to 400 per mailbox) are
-  kept on this PC, so the app starts instantly and you can read mail without a connection (Settings › Viewing to turn off or clear)
-- Address suggestions while typing To/Cc/Bcc, from iCloud Contacts and people you've emailed (↑/↓ and Enter or Tab to pick)
-- Signatures: one per account and alias (Settings › Composing); it switches when you change the From address
-- Print (Ctrl+P), Save as PDF and Save as .eml: the ••• button above a message, or right-click it
-- Accessibility: screen reader labels throughout, F6 / Shift+F6 to move between panes, arrow keys in the mailbox list and menus,
-  Shift+F10 for a message's menu, focus kept inside dialogs, reduced motion and high-contrast support
-- Low memory in the background: a minute after the window goes to the tray its web view is closed (mail checks,
-  notifications and scheduled sends keep running); it opens again from the tray icon or a notification
-- Junk: Move to Junk / Not Junk (Shift+J or the warning button), and Unsubscribe for mailing lists (one click where supported)
-- Mute a conversation, notifications per account, and do-not-disturb hours
-- Templates and quick replies; swipe actions in the message list
-- Create, rename and delete your own folders, shown as a tree
-- Pin mail to the top, Ctrl+K command palette, follow-up reminders and an Outbox for mail sent offline
-- Instant search in saved mail (works offline), accent colors, list density, taskbar unread badge and jump list
-- Calendar (iCloud): day, week and month views; add, change and delete events; meeting invitations with Accept / Maybe / Decline
-- Windows 11 Mica translucent window and an animated Mail / Calendar / Contacts switch and smooth motion throughout (sliding folder highlight, messages ripple in, dialogs open and close)
-- Contacts (iCloud): browse, search, add, change and delete contacts with emails, phones, addresses, birthday and notes
-- Welcome guide, What's New and an About page (Settings › About)
-- Stays quick with very large mailboxes: the list draws in chunks and selection updates only what changed
-- Several accounts: iCloud, Gmail, Outlook.com (Microsoft sign-in), Yahoo, Fastmail or any IMAP/SMTP server (Settings › Accounts › Add Account), each in its
-  own sidebar section, plus All Inboxes with everyone's mail together. Replies go out from the account the mail came to
-- Search (Ctrl+F): instant results from loaded mail, then a full search of the mailbox on iCloud (sender, recipients, subject, body)
-- Sort: newest/oldest, sender, subject, unread first, flagged first (the lines button next to Search)
-- Conversations: replies are grouped into one row, and the reading pane shows the whole conversation, including your replies from Sent (turn off in the sort menu)
-- Notifications play the Windows mail sound (can be turned off) and clicking one opens that email
-- Select several messages (Ctrl+click, Shift+click, Shift+↑/↓, Ctrl+A) to mark read/unread, flag, move or delete them together
-- Right-click a message for Reply, Forward, Mark as Read/Unread, Flag, Move to, Delete
-- Drag messages onto a mailbox in the sidebar to move them
-- Empty Trash (button at the top of Trash, or right-click Trash), with a confirmation
-- Delete moves to Trash; deleting inside Trash removes for good
-- Fast reading: messages open instantly from a local cache; the top of the list and the messages next to the one
-  you're reading are fetched in the background over a second connection, so the list never waits on it
-- Native Windows title bar (minimize, maximize with Snap Layouts, close), coloured to match light or dark mode
-- Settings (gear at the bottom left, or Ctrl+,): appearance (Windows/light/dark), how often to check
-  for mail, new-mail notifications, ask before deleting, your name, send-from alias, signature,
-  quoting in replies, when to mark messages read, remote images, and text size
-- Keyboard: ↑/↓ or J/K move, R reply, Shift+R reply all, F forward, N new, U read/unread, Ctrl+, settings, Del delete, F5 refresh, Ctrl+Enter send, Esc close
-
-## Server settings used
-
-| | Host | Port | Security |
-|---|---|---|---|
-| IMAP | imap.mail.me.com | 993 | TLS |
-| SMTP | smtp.mail.me.com | 587 | STARTTLS |
-
-## Next ideas
+## Roadmap
 
 Auto-update and code signing.
-
-## Screenshots
-
-| Conversations | Dark mode | Compose |
-|---|---|---|
-| ![](docs/conversation.png) | ![](docs/dark.png) | ![](docs/compose.png) |
 
 ## Releases
 
