@@ -120,6 +120,7 @@ const DEFAULT_SETTINGS = {
   accent: "default",
   density: "regular",
   taskbarBadge: true,
+  mica: true,
   pinned: [],
 };
 
@@ -137,7 +138,11 @@ function applySettings() {
   else document.documentElement.dataset.theme = settings.theme;
   // Keep the native Windows title bar in the same light/dark theme as the app.
   const dark = settings.theme === "dark" || (settings.theme === "system" && darkQuery.matches);
-  invoke("set_titlebar_theme", { dark }).catch(() => {});
+  // Mica (Windows 11) shows the desktop's tint through the sidebar and title bar.
+  // Rust answers whether it is really on, so Windows 10 keeps the solid look.
+  invoke("set_titlebar_theme", { dark, mica: settings.mica !== false })
+    .then((on) => document.documentElement.classList.toggle("mica", on === true))
+    .catch(() => document.documentElement.classList.remove("mica"));
   if (typeof applyLook === "function") applyLook();
 }
 darkQuery.addEventListener("change", applySettings);
@@ -4055,6 +4060,9 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.22.0", ["Mica: on Windows 11 the sidebar and title bar take on your desktop's tint (Settings › General › Translucent window)",
+    "The Mail, Calendar and Contacts switch now slides between sections, and each section fades in",
+    "Animations are turned off when Windows is set to show fewer animations"]],
   ["0.21.2", ["Fixed: What's New kept popping up when you opened the app. It now shows once for each new version"]],
   ["0.21.0", ["Contacts: your iCloud contacts, searchable, with letter headings. Add, change and delete contacts; they sync with your iPhone and Mac",
     "Emails, phone numbers, addresses, birthday and notes, with Home, Work and Mobile labels",

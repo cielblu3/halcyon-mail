@@ -90,6 +90,8 @@ struct AppState {
     show_gen: AtomicU64,
     /// The window has unsaved work (a message being written), so it must not be closed.
     ui_busy: AtomicBool,
+    /// Mica is on (Windows 11 and the setting allows it).
+    mica: AtomicBool,
     /// A message a notification asked to open, waiting for the window to pick it up.
     pending_open: StdMutex<Option<OpenTarget>>,
     /// A jump-list task (New Message, Calendar, Contacts) waiting for the window.
@@ -171,7 +173,7 @@ fn ensure_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     let config = app.config().app.windows.iter().find(|w| w.label == "main").cloned()?;
     let w = tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()?;
     let dark = w.theme().map(|t| t == tauri::Theme::Dark).unwrap_or(false);
-    style_titlebar(&w, dark);
+    apply_backdrop(&w, dark, app.state::<AppState>().mica.load(Ordering::SeqCst));
     Some(w)
 }
 
@@ -1277,12 +1279,64 @@ async fn prefetch(app: AppHandle, state: State<'_, AppState>, account: Option<St
 
 /// Colours the native Windows title bar (real minimize/maximize/close buttons,
 /// Snap Layouts included) to match the app's light or dark theme.
+/// With `mica`, also puts the Windows 11 Mica backdrop behind the window (the page
+/// keeps its own solid panes) and answers whether Mica is on. Windows 10 has no Mica,
+/// so there it stays off and the title bar keeps its solid colour.
 #[tauri::command]
-fn set_titlebar_theme(app: AppHandle, dark: bool) {
+fn set_titlebar_theme(app: AppHandle, state: State<'_, AppState>, dark: bool, mica: Option<bool>) -> bool {
+    let on = mica.unwrap_or(false) && mica_supported();
+    state.mica.store(on, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
-        style_titlebar(&w, dark);
+        apply_backdrop(&w, dark, on);
+    }
+    on
+}
+
+fn apply_backdrop(w: &tauri::WebviewWindow, dark: bool, mica: bool) {
+    use tauri::window::{Effect, EffectsBuilder};
+    if mica {
+        let _ = w.set_effects(EffectsBuilder::new().effect(if dark { Effect::MicaDark } else { Effect::MicaLight }).build());
+    } else {
+        let _ = w.set_effects(None);
+    }
+    style_titlebar(w, dark);
+    if mica {
+        clear_caption_colors(w);
     }
 }
+
+/// Mica needs Windows 11 (build 22000 or later).
+#[cfg(windows)]
+fn mica_supported() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+        .ok()
+        .and_then(|b| b.trim().parse::<u32>().ok())
+        .is_some_and(|b| b >= 22000)
+}
+
+#[cfg(not(windows))]
+fn mica_supported() -> bool {
+    false
+}
+
+/// Lets Mica show through the title bar: the default caption and text colours.
+#[cfg(windows)]
+fn clear_caption_colors(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
+    let Ok(hwnd) = window.hwnd() else { return };
+    let default: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+    unsafe {
+        DwmSetWindowAttribute(hwnd.0 as _, DWMWA_CAPTION_COLOR as _, &default as *const u32 as _, 4);
+        DwmSetWindowAttribute(hwnd.0 as _, DWMWA_TEXT_COLOR as _, &default as *const u32 as _, 4);
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_caption_colors(_window: &tauri::WebviewWindow) {}
 
 #[cfg(windows)]
 fn style_titlebar(window: &tauri::WebviewWindow, dark: bool) {

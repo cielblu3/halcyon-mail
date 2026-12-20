@@ -596,7 +596,19 @@ small.block { display: block; font-size: 12px; margin-top: 2px; line-height: 1.4
 .app-switch button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 5px 4px; border-radius: 7px; cursor: pointer; min-width: 0; }
 .app-switch button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app-switch button svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.app-switch button.active { background: var(--bg); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.app-switch { position: relative; isolation: isolate; }
+.app-switch button { flex: 1 1 0%; position: relative; z-index: 1; transition: flex-grow .32s cubic-bezier(.2,.8,.2,1), color .2s ease; }
+.app-switch button.active { flex-grow: 2.2; color: var(--text); }
+.app-switch button:hover:not(.active) { color: var(--text); }
+.app-switch button span { max-width: 0; opacity: 0; transition: max-width .32s cubic-bezier(.2,.8,.2,1), opacity .18s ease; }
+.app-switch button.active span { max-width: 90px; opacity: 1; transition-delay: 0s, .08s; }
+.app-switch button svg { transition: transform .18s ease; }
+.app-switch button:active svg { transform: scale(.86); }
+.app-switch-pill { position: absolute; top: 2px; bottom: 2px; left: 0; width: 0; border-radius: 7px; background: var(--bg); box-shadow: 0 1px 3px rgba(0,0,0,.14), 0 0 0 .5px rgba(0,0,0,.04); z-index: 0; pointer-events: none;
+  transition: transform .32s cubic-bezier(.2,.8,.2,1), width .32s cubic-bezier(.2,.8,.2,1); }
+@media (prefers-reduced-motion: reduce) {
+  .app-switch button, .app-switch button span, .app-switch-pill, .app-switch button svg { transition: none !important; }
+}
 .cal-side, .contacts-side, .cal-view, .contacts-view { display: none; }
 .app.mode-cal .list-pane, .app.mode-cal .reader-pane, .app.mode-contacts .list-pane, .app.mode-contacts .reader-pane,
 .app.mode-cal .splitter[data-split="list"], .app.mode-contacts .splitter[data-split="list"],
@@ -690,8 +702,6 @@ small.block { display: block; font-size: 12px; margin-top: 2px; line-height: 1.4
 .ev-card .modal-actions .btn.primary { background: var(--accent); color: #fff; }
 .ev-card .modal-actions .btn.danger-outline { background: transparent; color: var(--danger); }
 #confirm, #ask-text { z-index: 950; }
-.app-switch button:not(.active) span { display: none; }
-.app-switch button.active { flex: 2.2; }
 
 /* ---------- 0.21: contacts ---------- */
 .contacts-view { flex-direction: row !important; }
@@ -729,3 +739,11 @@ small.block { display: block; font-size: 12px; margin-top: 2px; line-height: 1.4
 .ct-edit-row textarea, .ct-edit-sec > textarea { resize: vertical; width: 100%; }
 .ct-edit-sec > input[type="date"] { align-self: flex-start; }
 .ct-rm { width: 30px; height: 30px; }
+
+/* ---------- 0.22: Mica (Windows 11) ---------- */
+/* Rust turns Mica on only where Windows supports it and then adds .mica to <html>.
+   The sidebar lets the desktop tint through; mail, calendar and contacts stay solid. */
+html.mica:has(#app:not(.hidden)), html.mica:has(#app:not(.hidden)) body { background: transparent; }
+html.mica #app .list-pane, html.mica #app .reader-pane, html.mica #calendar-view, html.mica #contacts-view { background: var(--bg); }
+html.mica .sidebar { background: color-mix(in srgb, var(--sidebar) 28%, transparent); }
+html.mica .app-switch { background: color-mix(in srgb, var(--text) 8%, transparent); }

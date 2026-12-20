@@ -45,6 +45,7 @@
         </button>
       </div>
       <div class="app-switch" role="group" aria-label="Switch between Mail, Calendar and Contacts">
+        <span class="app-switch-pill" aria-hidden="true"></span>
         <button type="button" data-mode="mail" class="active" aria-pressed="true" title="Mail"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg><span>Mail</span></button>
         <button type="button" data-mode="calendar" aria-pressed="false" title="Calendar"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg><span>Calendar</span></button>
         <button type="button" data-mode="contacts" aria-pressed="false" title="Contacts"><svg viewBox="0 0 24 24"><circle cx="12" cy="9" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span>Contacts</span></button>
@@ -240,6 +241,8 @@
                 <option value="regular">Regular</option>
                 <option value="roomy">Roomy</option>
               </select></label>
+            <label class="setting" id="mica-setting"><span>Translucent window (Mica, Windows 11)</span>
+              <input type="checkbox" class="switch" data-key="mica" /></label>
             <label class="setting"><span>Show the unread count on the taskbar icon</span>
               <input type="checkbox" class="switch" data-key="taskbarBadge" /></label>
             <div class="setting"><span>New mail</span><span id="push-status" class="status">Arrives instantly (push)</span></div>

@@ -81,12 +81,69 @@ function setAppMode(mode) {
     b.classList.toggle("active", b.dataset.mode === mode);
     b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
   }
+  placeSwitchPill(true);
+  const prev = app.dataset.prevMode;
+  app.dataset.prevMode = mode;
+  if (prev && prev !== mode) animateModeChange(mode);
   document.querySelector(".sidebar-head .brand").textContent = mode === "calendar" ? "Calendar" : mode === "contacts" ? "Contacts" : "Mail";
   $("btn-compose").title = mode === "calendar" ? "New event" : mode === "contacts" ? "New contact" : "New message (N)";
   $("btn-compose").setAttribute("aria-label", $("btn-compose").title);
 }
 
 function showMail() { setAppMode("mail"); }
+
+// ---------- switch animation ----------
+
+const fewerAnimations = matchMedia("(prefers-reduced-motion: reduce)");
+
+/** Puts the sliding highlight under the active section. The buttons share the row by
+ * flex-grow (the active one 2.2, the others 1), so its final place can be worked out
+ * now, while the buttons are still growing and shrinking towards it. */
+function placeSwitchPill(animate) {
+  const sw = document.querySelector(".app-switch");
+  const pill = sw?.querySelector(".app-switch-pill");
+  if (!pill) return;
+  const buttons = [...sw.querySelectorAll("button[data-mode]")];
+  const cs = getComputedStyle(sw);
+  const pad = parseFloat(cs.paddingLeft) || 0;
+  const gap = parseFloat(cs.columnGap) || 0;
+  const inner = sw.clientWidth - pad - (parseFloat(cs.paddingRight) || 0) - gap * (buttons.length - 1);
+  const grow = buttons.map((b) => (b.classList.contains("active") ? 2.2 : 1));
+  // Each button's own padding comes first; flex-grow shares out what is left.
+  const bcs = getComputedStyle(buttons[0]);
+  const bpad = (parseFloat(bcs.paddingLeft) || 0) + (parseFloat(bcs.paddingRight) || 0);
+  const unit = (inner - bpad * buttons.length) / grow.reduce((a, b) => a + b, 0);
+  const widthOf = (k) => grow[k] * unit + bpad;
+  let left = pad;
+  const i = buttons.findIndex((b) => b.classList.contains("active"));
+  if (i < 0) return;
+  for (let k = 0; k < i; k++) left += widthOf(k) + gap;
+  if (!animate || fewerAnimations.matches) pill.style.transition = "none";
+  pill.style.transform = `translateX(${left}px)`;
+  pill.style.width = `${widthOf(i)}px`;
+  if (pill.style.transition) { void pill.offsetWidth; pill.style.transition = ""; }
+}
+{
+  const sw = document.querySelector(".app-switch");
+  if (sw && window.ResizeObserver) new ResizeObserver(() => placeSwitchPill(false)).observe(sw);
+  requestAnimationFrame(() => placeSwitchPill(false));
+}
+
+/** Fades the section that just opened in, with a small rise. */
+function animateModeChange(mode) {
+  if (fewerAnimations.matches || !Element.prototype.animate) return;
+  const parts = mode === "calendar" ? ["#calendar-view", "#cal-side"]
+    : mode === "contacts" ? ["#contacts-view", "#contacts-side"]
+    : ["#app .list-pane", "#app .reader-pane", "#app .folders"];
+  parts.forEach((sel, n) => {
+    const el = document.querySelector(sel);
+    if (!el) return;
+    el.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "none" }],
+      { duration: 240, delay: n * 30, easing: "cubic-bezier(.2,.8,.2,1)", fill: "backwards" });
+  });
+  const brand = document.querySelector(".sidebar-head .brand");
+  brand?.animate([{ opacity: 0, transform: "translateX(-4px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: "ease-out" });
+}
 
 async function showCalendar() {
   closeMenus();
