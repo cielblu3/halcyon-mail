@@ -88,6 +88,8 @@ function setAppMode(mode) {
   if (prev && prev !== mode) animateModeChange(mode);
   document.querySelector(".sidebar-head .brand").textContent = mode === "calendar" ? "Calendar" : mode === "contacts" ? "Contacts" : "Mail";
   $("btn-compose").title = mode === "calendar" ? "New event" : mode === "contacts" ? "New contact" : "New message (N)";
+  // A pencil writes a message; a plus adds an event or a contact.
+  $("btn-compose").querySelector("svg").innerHTML = mode === "mail" ? '<path d="M4 20h4l10.5-10.5-4-4L4 16v4zM16 4l4 4"/>' : '<path d="M12 5v14M5 12h14"/>';
   $("btn-compose").setAttribute("aria-label", $("btn-compose").title);
 }
 

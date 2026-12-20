@@ -29,7 +29,7 @@ Halcyon Mail is an independent project. It is not made by, affiliated with, or e
 - Windows 11 Mica backdrop, native title bar with Snap Layouts, and light or dark mode with accent colors.
 - Smooth motion throughout: the section switch, the folder highlight and the message list all animate. Animations follow Windows' reduce-motion setting.
 - Press Ctrl+K and type a command. The taskbar shows an unread badge, and the jump list has quick links. The app can start with Windows and run in the tray.
-- Fast with large mailboxes. It uses little memory when hidden, and its offline cache means it starts instantly.
+- Fast with large mailboxes, and its offline cache means it starts instantly.
 - Accessible: screen reader labels, full keyboard control (press ? for every shortcut), and high-contrast support.
 - Print messages, save them as PDF or .eml, and preview attachments inside the app.
 
@@ -72,7 +72,7 @@ Halcyon Mail is an independent project. It is not made by, affiliated with, or e
 
 **Notifications and background**
 - New mail arrives instantly and shows a Windows notification; click it to open the message.
-- Settings › General: turn notifications off per account, set do-not-disturb hours, keep the app running in the tray, start with Windows, and use less memory in the background.
+- Settings › General: turn notifications off per account, set do-not-disturb hours, keep the app running in the tray and start with Windows.
 - Mute a busy conversation from its right-click menu to stop notifications for new replies.
 
 **Keyboard**

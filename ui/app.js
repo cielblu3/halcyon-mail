@@ -4065,6 +4065,10 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.24.0", ["What's New no longer pops up by itself; find it under Settings › About",
+    "Removed the \"Use less memory in the background\" option: the window now stays ready in the background",
+    "Calendar and Contacts use a + button for new events and contacts",
+    "Fixed: no more blue line around the fields when writing a message"]],
   ["0.23.0", ["More motion: the highlight slides between folders, messages ripple in when you change folder, and messages, New Message and Settings open and close smoothly",
     "Fixed: the heavy blue box around the To field (and other fields) when writing a message; focus now shows as a thin accent line"]],
   ["0.22.0", ["Mica: on Windows 11 the sidebar and title bar take on your desktop's tint (Settings › General › Translucent window)",
@@ -4140,9 +4144,8 @@ async function greetAfterSignIn() {
     rememberFocus();
     $("welcome").classList.remove("hidden");
     $("welcome-ok").focus();
-  } else if (appVersion && seen && newerVersion(appVersion, seen) && RELEASE_NOTES.some(([v]) => v === appVersion)) {
-    showWhatsNew();
   }
+  // What's New no longer opens by itself: it lives under Settings › About.
   // Remember the newest version seen. Opening an older copy (an installed one next to
   // the standalone .exe, say) must not make the newer one show What's New again.
   if (appVersion && (!seen || newerVersion(appVersion, seen))) {

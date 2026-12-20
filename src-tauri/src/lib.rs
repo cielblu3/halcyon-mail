@@ -51,8 +51,6 @@ struct Prefs {
     rules: Vec<automation::Rule>,
     /// Keep the folder list, newest messages and read mail on this PC for offline use.
     offline_cache: bool,
-    /// Close the window's WebView2 (most of the app's memory) a minute after it goes to the tray.
-    free_memory_in_tray: bool,
     /// Accounts (lowercase addresses) whose new mail doesn't notify.
     quiet_accounts: Vec<String>,
     /// Do not disturb: no notifications between these local times ("22:00" to "07:00").
@@ -66,7 +64,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, free_memory_in_tray: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new() }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new() }
     }
 }
 
@@ -186,32 +184,9 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// Hides the window to the tray. After a minute there, its WebView2 is closed to give back
-/// its memory (often 150 MB or more); mail checks, notifications and scheduled sends keep
-/// running in Rust, and the window is rebuilt when it's opened again.
+/// Hides the window to the tray. Mail checks, notifications and scheduled sends keep running.
 fn hide_to_tray(window: &tauri::Window) {
     let _ = window.hide();
-    let app = window.app_handle().clone();
-    let state = app.state::<AppState>();
-    let gen_at_hide = state.show_gen.load(Ordering::SeqCst);
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            let state = app.state::<AppState>();
-            if state.show_gen.load(Ordering::SeqCst) != gen_at_hide || !state.prefs.lock().unwrap().free_memory_in_tray {
-                return;
-            }
-            let Some(w) = app.get_webview_window("main") else { return };
-            if w.is_visible().unwrap_or(true) {
-                return;
-            }
-            if state.ui_busy.load(Ordering::SeqCst) {
-                continue; // a message is being written: try again later
-            }
-            let _ = w.destroy();
-            return;
-        }
-    });
 }
 
 // ---------- muted conversations ----------
@@ -1421,10 +1396,7 @@ pub fn run() {
             // its saved settings before WebView2 opens its storage.
             let prefs = load_prefs(&handle);
             let hidden = std::env::args().any(|a| a == HIDDEN_ARG);
-            // Started quietly at login: skip WebView2 entirely until the window is opened.
-            if !(hidden && prefs.free_memory_in_tray && prefs.run_in_background) {
-                ensure_main_window(&handle);
-            }
+            ensure_main_window(&handle);
             register_for_notifications(&handle);
             let id = handle.config().identifier.clone();
             std::thread::spawn(move || {
