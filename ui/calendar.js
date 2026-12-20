@@ -82,6 +82,7 @@ function setAppMode(mode) {
     b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
   }
   placeSwitchPill(true);
+  if (mode === "mail" && typeof placeFolderPill === "function") requestAnimationFrame(() => placeFolderPill(true));
   const prev = app.dataset.prevMode;
   app.dataset.prevMode = mode;
   if (prev && prev !== mode) animateModeChange(mode);

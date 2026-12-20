@@ -383,6 +383,7 @@ function renderFolders() {
     renderAccountFolders(nav);
   }
   a11yFolders();
+  if (typeof placeFolderPill === "function") placeFolderPill();
 }
 
 function renderAccountFolders(nav) {
@@ -747,7 +748,8 @@ function renderList() {
   const scroll = list.scrollTop;
   const frag = document.createDocumentFragment();
   const key = state.folder + "\u0001" + (state.search.results ? "s" : "");
-  if (state.renderFolder !== key) { state.renderFolder = key; state.renderLimit = RENDER_CHUNK; }
+  const switched = state.renderFolder !== key;
+  if (switched) { state.renderFolder = key; state.renderLimit = RENDER_CHUNK; }
   const rows = computeRows();
   // Keep the selected row drawn.
   const selIdx = state.selected != null ? rows.findIndex((r) => r.uid === state.selected) : -1;
@@ -755,7 +757,8 @@ function renderList() {
   for (const r of rows.slice(0, state.renderLimit)) frag.append(buildRow(r));
   appendListFooter(frag, p);
   list.replaceChildren(frag);
-  list.scrollTop = scroll;
+  list.scrollTop = switched ? 0 : scroll;
+  if (switched && typeof animateListIn === "function") animateListIn(list);
   syncActiveDescendant();
   updateFolderCount(p);
 }
@@ -2021,6 +2024,7 @@ async function saveDraft(quiet) {
 
 function hideCompose() {
   clearInterval(autosaveTimer);
+  if (typeof animateOut === "function" && !$("compose").classList.contains("hidden")) animateOut($("compose"));
   $("compose").classList.add("hidden");
   rawInvoke("set_ui_busy", { busy: false }).catch(() => {});
   restoreFocus();
@@ -2332,6 +2336,7 @@ function openSettings() {
 
 function closeSettings() {
   if ($("settings").classList.contains("hidden")) return;
+  if (typeof animateOut === "function") animateOut($("settings"));
   $("settings").classList.add("hidden");
   restoreFocus();
   if (state.current) renderMessage(state.current); // text size / images may have changed
@@ -4060,6 +4065,8 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.23.0", ["More motion: the highlight slides between folders, messages ripple in when you change folder, and messages, New Message and Settings open and close smoothly",
+    "Fixed: the heavy blue box around the To field (and other fields) when writing a message; focus now shows as a thin accent line"]],
   ["0.22.0", ["Mica: on Windows 11 the sidebar and title bar take on your desktop's tint (Settings › General › Translucent window)",
     "The Mail, Calendar and Contacts switch now slides between sections, and each section fades in",
     "Animations are turned off when Windows is set to show fewer animations"]],

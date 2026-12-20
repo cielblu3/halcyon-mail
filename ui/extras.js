@@ -289,3 +289,72 @@ function runPaletteItem(it) {
 }
 
 applyLook();
+
+
+// ---------- motion (0.23) ----------
+
+const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const EASE = "cubic-bezier(.2,.8,.2,1)";
+
+/** Messages ripple in, top first, when you open another folder. */
+function animateListIn(list) {
+  if (lessMotion.matches || !Element.prototype.animate) return;
+  const rows = [...list.children].slice(0, 16);
+  rows.forEach((r, i) => r.animate(
+    [{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }],
+    { duration: 280, delay: i * 16, easing: EASE, fill: "backwards" }));
+}
+
+/** A dialog closes with a short fade and drop. A copy (without ids) plays it, so the
+ * real dialog is hidden straight away and can open again at once. */
+function animateOut(backdrop) {
+  if (lessMotion.matches || !backdrop || !Element.prototype.animate) return;
+  const ghost = backdrop.cloneNode(true);
+  ghost.removeAttribute("id");
+  ghost.querySelectorAll("[id]").forEach((e) => e.removeAttribute("id"));
+  ghost.querySelectorAll("iframe").forEach((e) => e.remove());
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.inert = true;
+  ghost.style.pointerEvents = "none";
+  ghost.style.animation = "none";
+  const card = ghost.firstElementChild;
+  if (card) card.style.animation = "none";
+  document.body.append(ghost);
+  ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, easing: "ease-in", fill: "forwards" });
+  const done = () => ghost.remove();
+  if (card) card.animate([{ transform: "none", opacity: 1 }, { transform: "translateY(10px) scale(.98)", opacity: 0 }], { duration: 160, easing: "ease-in", fill: "forwards" }).onfinish = done;
+  setTimeout(done, 400);
+}
+
+/** The folder highlight slides from the old folder to the new one. */
+const folderPill = document.createElement("div");
+folderPill.className = "folder-pill";
+folderPill.setAttribute("aria-hidden", "true");
+let folderPillKey = null;
+
+function placeFolderPill(instant) {
+  const nav = $("folders");
+  const active = nav.querySelector(".folder.active");
+  if (!active || !active.offsetHeight) {
+    folderPill.remove();
+    nav.classList.remove("has-pill");
+    folderPillKey = null;
+    return;
+  }
+  // The folder list is redrawn often (counts change); the pill goes back in each time.
+  if (folderPill.parentNode !== nav) nav.prepend(folderPill);
+  nav.classList.add("has-pill");
+  const key = (active.dataset.account || "") + "\u0001" + (active.dataset.folder || active.textContent);
+  const go = { y: active.offsetTop, x: active.offsetLeft, w: active.offsetWidth, h: active.offsetHeight };
+  const css = (p) => ({ transform: `translate(${p.x}px, ${p.y}px)`, width: p.w + "px", height: p.h + "px" });
+  const from = folderPill._at;
+  Object.assign(folderPill.style, css(go));
+  if (!instant && from && folderPillKey && folderPillKey !== key && !lessMotion.matches && folderPill.animate) {
+    // A script animation keeps running when a redraw takes the pill out and puts it back.
+    folderPill._anim?.cancel();
+    folderPill._anim = folderPill.animate([css(from), css(go)], { duration: 300, easing: EASE });
+  }
+  folderPill._at = go;
+  folderPillKey = key;
+}
+if (window.ResizeObserver) new ResizeObserver(() => placeFolderPill(true)).observe($("folders"));

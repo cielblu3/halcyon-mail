@@ -130,7 +130,7 @@ cargo run -p mail-core --example smoke
 - Pin mail to the top, Ctrl+K command palette, follow-up reminders and an Outbox for mail sent offline
 - Instant search in saved mail (works offline), accent colors, list density, taskbar unread badge and jump list
 - Calendar (iCloud): day, week and month views; add, change and delete events; meeting invitations with Accept / Maybe / Decline
-- Windows 11 Mica translucent window and an animated Mail / Calendar / Contacts switch
+- Windows 11 Mica translucent window and an animated Mail / Calendar / Contacts switch and smooth motion throughout (sliding folder highlight, messages ripple in, dialogs open and close)
 - Contacts (iCloud): browse, search, add, change and delete contacts with emails, phones, addresses, birthday and notes
 - Welcome guide, What's New and an About page (Settings › About)
 - Stays quick with very large mailboxes: the list draws in chunks and selection updates only what changed
