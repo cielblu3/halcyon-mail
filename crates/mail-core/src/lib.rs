@@ -8,6 +8,7 @@ pub mod ics;
 pub mod imap;
 pub mod model;
 pub mod oauth;
+pub mod otp;
 pub mod secrets;
 pub mod smtp;
 pub mod vcard;

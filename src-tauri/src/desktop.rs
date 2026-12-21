@@ -113,3 +113,50 @@ mod tests {
         assert_eq!(action_from_args(["halcyon.exe".to_string(), "--hidden".to_string()]), None);
     }
 }
+
+/// Puts text on the Windows clipboard (used by a notification's "Copy code" button).
+#[cfg(windows)]
+pub fn copy_text(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        // The clipboard can be busy for a moment; try a few times.
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            return false;
+        }
+        EmptyClipboard();
+        let bytes = wide.len() * 2;
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let mut ok = false;
+        if !mem.is_null() {
+            let p = GlobalLock(mem) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                GlobalUnlock(mem);
+                ok = !SetClipboardData(CF_UNICODETEXT as u32, mem).is_null();
+            }
+            if !ok {
+                GlobalFree(mem);
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn copy_text(_text: &str) -> bool {
+    false
+}

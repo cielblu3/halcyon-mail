@@ -2,7 +2,7 @@
 //! you've read are kept on this PC, so the app starts instantly and works offline.
 //! Contacts for autocomplete are kept here too.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -15,8 +15,6 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{AppState, CmdResult, client_for};
 
-/// Bodies kept per mailbox; older ones are pruned.
-const BODIES_PER_FOLDER: usize = 400;
 /// Contacts are refreshed in the background when older than this.
 const CONTACTS_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
 
@@ -102,6 +100,8 @@ fn body_path(d: &std::path::Path, folder: &str, uid: u32) -> PathBuf {
 pub async fn save_bodies(app: &AppHandle, email: &str, bodies: Vec<MessageDetail>) {
     if bodies.is_empty() || !enabled(app) { return; }
     let Some(d) = dir_for(app, email).await else { return };
+    let Some(app_root) = root(app) else { return };
+    let limit = limit_bytes(app);
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let mut folders = std::collections::HashSet::new();
         for b in &bodies {
@@ -111,26 +111,62 @@ pub async fn save_bodies(app: &AppHandle, email: &str, bodies: Vec<MessageDetail
             }
             folders.insert(b.folder.clone());
         }
-        if WRITES.fetch_add(bodies.len() as u32, Ordering::Relaxed) % 50 < bodies.len() as u32 {
-            for f in folders {
-                prune(&d.join("bodies").join(hex(&f)));
-            }
+        let _ = folders;
+        if WRITES.fetch_add(bodies.len() as u32, Ordering::Relaxed) % 25 < bodies.len() as u32 {
+            enforce_limit(&app_root, limit);
         }
     })
     .await;
 }
 
-fn prune(dir: &std::path::Path) {
+/// Every file under `dir` (recursively) with its size and modified time.
+fn walk(dir: &Path, out: &mut Vec<(SystemTime, u64, PathBuf)>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    if files.len() <= BODIES_PER_FOLDER { return; }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, p) in files.into_iter().skip(BODIES_PER_FOLDER) {
-        let _ = std::fs::remove_file(p);
+    for e in rd.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            walk(&e.path(), out);
+        } else {
+            out.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), e.path()));
+        }
     }
+}
+
+/// Total size of the files under `dir`.
+pub fn dir_size(dir: &Path) -> u64 {
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    files.iter().map(|f| f.1).sum()
+}
+
+/// Keeps the whole mail cache (all accounts) under `limit` bytes by removing the oldest
+/// saved messages first, down to 90% of the limit. Folder lists and contacts are kept.
+fn enforce_limit(root: &Path, limit: u64) {
+    if limit == 0 { return; }
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= limit { return; }
+    let target = limit / 10 * 9;
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut bodies: Vec<_> = files.into_iter().filter(|f| f.2.to_string_lossy().contains(&format!("{sep}bodies{sep}"))).collect();
+    bodies.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, len, p) in bodies {
+        if total <= target { break; }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn limit_bytes(app: &AppHandle) -> u64 {
+    app.state::<AppState>().prefs.lock().unwrap().offline_cache_mb as u64 * 1024 * 1024
+}
+
+/// Applies a new size limit in the background (after the setting changes).
+pub fn enforce_limit_soon(app: &AppHandle) {
+    let (Some(r), limit) = (root(app), limit_bytes(app)) else { return };
+    tauri::async_runtime::spawn_blocking(move || enforce_limit(&r, limit));
 }
 
 pub async fn load_body(app: &AppHandle, email: &str, folder: &str, uid: u32) -> Option<MessageDetail> {
@@ -163,6 +199,117 @@ pub async fn cached_list(app: AppHandle, state: State<'_, AppState>, account: Op
 pub async fn clear_offline_cache(app: AppHandle, state: State<'_, AppState>, account: Option<String>) -> CmdResult<()> {
     let c = client_for(&state, account.as_deref()).await?;
     clear(&app, &c.account().email);
+    Ok(())
+}
+
+/// Removes saved mail and contacts for every account.
+#[tauri::command]
+pub async fn clear_all_offline_cache(app: AppHandle) -> CmdResult<()> {
+    if let Some(r) = root(&app) {
+        let _ = tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(r)).await;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct CacheUsage {
+    /// Saved mail and contacts, all accounts.
+    mail: u64,
+    /// Remote images and other web content WebView2 keeps, plus attachments opened from mail.
+    web: u64,
+    /// The saved-mail limit in bytes (0 = none).
+    limit: u64,
+}
+
+fn web_cache_dirs(app: &AppHandle) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(d) = app.path().app_local_data_dir() {
+        let p = d.join("EBWebView").join("Default");
+        for sub in ["Cache", "Code Cache", "GPUCache", "Service Worker"] {
+            v.push(p.join(sub));
+        }
+    }
+    if let Ok(d) = app.path().app_cache_dir() {
+        v.push(d.join("attachments"));
+    }
+    v
+}
+
+/// How much disk the caches use.
+#[tauri::command]
+pub async fn cache_usage(app: AppHandle) -> CmdResult<CacheUsage> {
+    let mail_root = root(&app);
+    let web = web_cache_dirs(&app);
+    let limit = limit_bytes(&app);
+    let (mail, web) = tauri::async_runtime::spawn_blocking(move || {
+        (mail_root.map(|r| dir_size(&r)).unwrap_or(0), web.iter().map(|d| dir_size(d)).sum::<u64>())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(CacheUsage { mail, web, limit })
+}
+
+/// Clears WebView2's image/web cache and the copies of attachments opened from mail.
+/// Settings, sign-ins and saved mail are kept.
+#[tauri::command]
+pub async fn clear_web_cache(app: AppHandle, window: tauri::WebviewWindow) -> CmdResult<()> {
+    if let Ok(d) = app.path().app_cache_dir() {
+        let d = d.join("attachments");
+        // A file still open in another app stays; the rest goes.
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let mut files = Vec::new();
+            walk(&d, &mut files);
+            for (_, _, p) in files {
+                let _ = std::fs::remove_file(p);
+            }
+        })
+        .await;
+    }
+    clear_webview_cache(&window).await
+}
+
+#[cfg(windows)]
+async fn clear_webview_cache(window: &tauri::WebviewWindow) -> CmdResult<()> {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+        ICoreWebView2_13, ICoreWebView2Profile2,
+    };
+    use windows_core::Interface;
+    type Tx = std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let tx: Tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+    let done = |tx: &Tx, r: Result<(), String>| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(r);
+        }
+    };
+    let tx2 = tx.clone();
+    window
+        .with_webview(move |wv| {
+            let started = (|| -> windows_core::Result<()> {
+                unsafe {
+                    let core: ICoreWebView2_13 = wv.controller().CoreWebView2()?.cast()?;
+                    let profile: ICoreWebView2Profile2 = core.Profile()?.cast()?;
+                    let tx3 = tx2.clone();
+                    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr: windows_core::Result<()>| {
+                        done(&tx3, hr.map_err(|e| format!("The cache could not be cleared ({e})")));
+                        Ok(())
+                    }));
+                    let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0 | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0);
+                    profile.ClearBrowsingData(kinds, &handler)
+                }
+            })();
+            if let Err(e) = started {
+                done(&tx2, Err(format!("Clearing the cache isn't available ({e})")));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), rx).await.map_err(|_| "Clearing the cache timed out".to_string())?.map_err(|e| e.to_string())?
+}
+
+#[cfg(not(windows))]
+async fn clear_webview_cache(_window: &tauri::WebviewWindow) -> CmdResult<()> {
     Ok(())
 }
 
@@ -297,6 +444,32 @@ pub async fn offline_search(app: AppHandle, state: State<'_, AppState>, account:
     .await
     .map_err(|e| e.to_string())?;
     Ok(found)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    #[test]
+    fn oldest_bodies_go_first() {
+        let root = std::env::temp_dir().join(format!("halcyon-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let b = root.join("acct").join("bodies").join("f");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(root.join("acct").join("folders.json"), vec![b'x'; 1000]).unwrap();
+        for i in 0..10 {
+            std::fs::write(b.join(format!("{i}.json")), vec![b'x'; 1000]).unwrap();
+            let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i * 10);
+            std::fs::File::options().write(true).open(b.join(format!("{i}.json"))).unwrap().set_modified(t).unwrap();
+        }
+        enforce_limit(&root, 6000);
+        assert!(root.join("acct").join("folders.json").exists());
+        assert!(!b.join("0.json").exists() && !b.join("5.json").exists());
+        assert!(b.join("6.json").exists() && b.join("9.json").exists());
+        assert!(dir_size(&root) <= 5400);
+        enforce_limit(&root, 0);
+        assert!(b.join("9.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

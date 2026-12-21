@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 mod automation;
+mod browser;
 mod offline;
 mod calendar;
 mod desktop;
@@ -51,6 +52,8 @@ struct Prefs {
     rules: Vec<automation::Rule>,
     /// Keep the folder list, newest messages and read mail on this PC for offline use.
     offline_cache: bool,
+    /// Most disk space (MB) saved mail may use; the oldest saved messages are removed past it. 0 = no limit.
+    offline_cache_mb: u32,
     /// Accounts (lowercase addresses) whose new mail doesn't notify.
     quiet_accounts: Vec<String>,
     /// Do not disturb: no notifications between these local times ("22:00" to "07:00").
@@ -66,7 +69,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new(), welcomed: false }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, offline_cache_mb: 500, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new(), welcomed: false }
     }
 }
 
@@ -418,7 +421,8 @@ async fn on_new_mail(handle: AppHandle, account: String, msgs: Vec<mail_core::Me
     {
         {
                 let wants = handle.state::<AppState>().prefs.lock().unwrap().notifications;
-                if wants && !window_is_active(&handle) {
+                let notify_now = wants && !window_is_active(&handle);
+                if notify_now {
                     let sender = |m: &mail_core::MessageSummary| {
                         m.from.split('<').next().unwrap_or(&m.from).trim().trim_matches('"').to_string()
                     };
@@ -431,7 +435,17 @@ async fn on_new_mail(handle: AppHandle, account: String, msgs: Vec<mail_core::Me
                         )
                     };
                     let target = msgs.first().map(|m| OpenTarget { account: account.clone(), folder: "INBOX".into(), uid: m.uid });
-                    notify(&handle, &title, &body, target);
+                    // A sign-in code gets a Copy button right on the notification.
+                    let code = if msgs.len() == 1 { find_code(&handle, &account, &msgs[0]).await } else { None };
+                    match code {
+                        Some(code) => {
+                            let body = format!("Code {code} · {body}");
+                            if let Err(e) = show_toast_with(&handle, &title, &body, target, Some(code)) {
+                                eprintln!("notification failed: {e}");
+                            }
+                        }
+                        None => notify(&handle, &title, &body, target),
+                    }
                 }
         }
     }
@@ -1107,7 +1121,11 @@ fn set_prefs(app: AppHandle, state: State<'_, AppState>, prefs: Prefs) -> CmdRes
         tray.set_visible(prefs.show_tray_icon).map_err(err)?;
     }
     std::fs::write(config_file(&app, "prefs.json")?, serde_json::to_vec_pretty(&prefs).map_err(err)?).map_err(err)?;
+    let limit_changed = state.prefs.lock().unwrap().offline_cache_mb != prefs.offline_cache_mb;
     *state.prefs.lock().unwrap() = prefs.clone();
+    if limit_changed {
+        offline::enforce_limit_soon(&app);
+    }
     Ok(prefs)
 }
 
@@ -1116,7 +1134,7 @@ fn set_prefs(app: AppHandle, state: State<'_, AppState>, prefs: Prefs) -> CmdRes
 #[tauri::command]
 fn open_link(app: AppHandle, url: String) -> CmdResult<()> {
     let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")) {
         return Err("Only web and email links can be opened".into());
     }
     app.opener().open_url(url.trim(), None::<&str>).map_err(err)
@@ -1135,6 +1153,23 @@ struct OpenTarget {
     uid: u32,
 }
 
+/// The one-time code in a new message: the subject first, then the body (fetched without
+/// marking it read, and kept in the cache so opening it is instant).
+async fn find_code(app: &AppHandle, account: &str, m: &mail_core::MessageSummary) -> Option<String> {
+    use mail_core::otp::{find_otp, html_to_text};
+    if let Some(c) = find_otp(&m.subject, "") {
+        return Some(c);
+    }
+    let lower = m.subject.to_lowercase();
+    if !["code", "verif", "sign", "log", "otp", "passcode", "pin", "confirm", "security", "auth"].iter().any(|k| lower.contains(k)) {
+        return None;
+    }
+    let client = client_for(&app.state::<AppState>(), Some(account)).await.ok()?;
+    let detail = tokio::time::timeout(std::time::Duration::from_secs(6), client.get_message("INBOX", m.uid)).await.ok()?.ok()?;
+    let text = if detail.text.trim().is_empty() { detail.html.as_deref().map(html_to_text).unwrap_or_default() } else { detail.text.clone() };
+    find_otp(&m.subject, &text)
+}
+
 fn notify(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarget>) {
     if let Err(e) = show_toast(app, title, body, target) {
         eprintln!("notification failed: {e}");
@@ -1142,16 +1177,31 @@ fn notify(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarget>) 
 }
 
 /// Windows toast with the mail sound; clicking it brings the window up and opens the message.
-#[cfg(windows)]
 fn show_toast(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarget>) -> CmdResult<()> {
+    show_toast_with(app, title, body, target, None)
+}
+
+/// With `code`, the toast has a "Copy code" button that puts the code on the clipboard.
+#[cfg(windows)]
+fn show_toast_with(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarget>, code: Option<String>) -> CmdResult<()> {
     use tauri_winrt_notification::{Sound, Toast};
     let sound = app.state::<AppState>().prefs.lock().unwrap().notification_sound;
     let handle = app.clone();
-    Toast::new(&app.config().identifier)
+    let mut toast = Toast::new(&app.config().identifier)
         .title(title)
         .text1(body)
-        .sound(if sound { Some(Sound::Mail) } else { None })
-        .on_activated(move |_| {
+        .sound(if sound { Some(Sound::Mail) } else { None });
+    // Windows 11 (22H2 and later) spots codes in a notification by itself and adds its own
+    // "Copy" chip, so our button would make two. Add ours only where Windows doesn't.
+    if let Some(c) = code.as_ref().filter(|_| windows_build() < 22621) {
+        toast = toast.add_button("Copy code", &format!("copy:{c}"));
+    }
+    toast
+        .on_activated(move |action| {
+            if let Some(c) = action.as_deref().and_then(|a| a.strip_prefix("copy:")) {
+                desktop::copy_text(c);
+                return Ok(());
+            }
             if let Some(t) = &target {
                 // A freshly built window picks this up once it has loaded.
                 *handle.state::<AppState>().pending_open.lock().unwrap() = Some(t.clone());
@@ -1167,7 +1217,7 @@ fn show_toast(app: &AppHandle, title: &str, body: &str, target: Option<OpenTarge
 }
 
 #[cfg(not(windows))]
-fn show_toast(app: &AppHandle, title: &str, body: &str, _target: Option<OpenTarget>) -> CmdResult<()> {
+fn show_toast_with(app: &AppHandle, title: &str, body: &str, _target: Option<OpenTarget>, _code: Option<String>) -> CmdResult<()> {
     app.notification().builder().title(title).body(body).show().map_err(err)
 }
 
@@ -1302,6 +1352,12 @@ fn apply_backdrop(w: &tauri::WebviewWindow, dark: bool, mica: bool) {
 /// Mica needs Windows 11 (build 22000 or later).
 #[cfg(windows)]
 fn mica_supported() -> bool {
+    windows_build() >= 22000
+}
+
+/// The Windows build number (22000+ is Windows 11), 0 if unknown.
+#[cfg(windows)]
+fn windows_build() -> u32 {
     use winreg::RegKey;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -1309,7 +1365,7 @@ fn mica_supported() -> bool {
         .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
         .ok()
         .and_then(|b| b.trim().parse::<u32>().ok())
-        .is_some_and(|b| b >= 22000)
+        .unwrap_or(0)
 }
 
 #[cfg(not(windows))]
@@ -1391,6 +1447,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
 }
 
 pub fn run() {
+    // A browser that still has the old code fill extension may start us: just exit, no window.
+    if browser::started_by_browser() {
+        return;
+    }
     tauri::Builder::default()
         // Must be first: launching the .exe again just brings the running app forward.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1432,6 +1492,8 @@ pub fn run() {
                 }
             }
             *state.prefs.lock().unwrap() = prefs;
+            // Browser code fill was removed: take away its registry entries and files.
+            std::thread::spawn(browser::remove_leftovers);
             *state.push_status.lock().unwrap() = "off".into();
             automation::start_scheduler(&handle);
             let h = handle.clone();
@@ -1482,6 +1544,9 @@ pub fn run() {
             offline::cached_folders,
             offline::cached_list,
             offline::clear_offline_cache,
+            offline::clear_all_offline_cache,
+            offline::cache_usage,
+            offline::clear_web_cache,
             offline::is_online,
             offline::contacts,
             offline::refresh_contacts,

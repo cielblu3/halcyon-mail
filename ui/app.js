@@ -11,7 +11,7 @@ const SHIFT = 2 ** 32;
 const ACCOUNT_CMDS = new Set(["list_folders", "list_messages", "get_message", "set_seen", "delete_message", "set_flags",
   "search_messages", "related_messages", "attachment_data", "save_attachments", "open_attachment", "recent_headers",
   "delete_messages", "move_messages", "empty_trash", "queue_send", "save_draft", "delete_draft", "prefetch", "run_rules",
-  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "create_folder", "rename_folder", "delete_folder", "offline_search", "clear_offline_cache",
+  "vip_messages", "schedule_send", "snooze", "unsnooze", "cached_folders", "cached_list", "create_folder", "rename_folder", "delete_folder", "offline_search", "clear_offline_cache", "clear_all_offline_cache", "cache_usage", "clear_web_cache",
   "contacts", "refresh_contacts", "sign_out", "save_eml"]);
 
 const acctIndex = (email) => state.accounts.findIndex((a) => a.email.toLowerCase() === (email || "").toLowerCase());
@@ -176,7 +176,8 @@ async function loadPrefs() {
 
 async function savePref(key, value) {
   try {
-    prefs = await invoke("set_prefs", { prefs: { ...prefs, [key]: value } });
+    const next = { ...prefs, [key]: value };
+    prefs = (await invoke("set_prefs", { prefs: next })) || next;
   } catch (e) {
     toast(String(e));
   }
@@ -857,7 +858,7 @@ function buildRow(r) {
     row.setAttribute("aria-label", [
       unread ? "Unread" : "", r.members.some((m) => m.flagged) ? "Flagged" : "",
       r.members.length > 1 ? `${r.members.length} messages from ${rowSenders(r)}` : `From ${displayName(latest.from)}`,
-      latest.subject || "(no subject)", shortDate(latest.date), latest._acct ? `to ${latest._acct}` : "",
+      latest.subject || "(no subject)", r.members.some((m) => m.has_attachments) ? "Has attachments" : "", shortDate(latest.date), latest._acct ? `to ${latest._acct}` : "",
     ].filter(Boolean).join(", "));
     row.draggable = state.folder !== ALL; // mailboxes differ per account
     const top = el("div", "top");
@@ -871,6 +872,12 @@ function buildRow(r) {
     }
     top.append(fromEl);
     if (r.members.length > 1) top.append(el("span", "count", String(r.members.length)));
+    if (r.members.some((m) => m.has_attachments)) {
+      const clip = el("span", "clip-icon");
+      clip.title = "Has attachments";
+      clip.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg>';
+      top.append(clip);
+    }
     const snoozed = folderRole(state.folder) === "snoozed" && state.schedule.snoozes.find((z) => bareId(z.message_id) === bareId(latest.message_id));
     top.append(el("span", "date" + (snoozed ? " until" : ""), snoozed ? "Until " + fmtWhen(new Date(snoozed.until * 1000)) : shortDate(latest.date)));
     const bottom = el("div", "bottom");
@@ -1377,6 +1384,7 @@ function messageParts(m, rerender, autoHeight) {
   if (m.attachments.length) parts.push(attachmentStrip(m));
 
   if (m.calendar && !isDraftsFolder(m.folder)) parts.unshift(inviteCard(m));
+  if (typeof smartCards === "function" && !isDraftsFolder(m.folder)) { try { parts.unshift(...smartCards(m)); } catch (e) { console.warn(e); } }
   if (m.unsubscribe && !isDraftsFolder(m.folder)) parts.push(unsubscribeBar(m));
   if (isDraftsFolder(m.folder)) {
     const bar = el("div", "image-bar");
@@ -1433,7 +1441,18 @@ function messageParts(m, rerender, autoHeight) {
     };
     // Capture phase so nothing inside the mail can swallow or redirect the click.
     frame.contentDocument?.addEventListener("click", onLink, true);
-    frame.contentDocument?.addEventListener("auxclick", onLink, true);
+    // Middle click opens a link too; right click (also an "auxclick") only shows the menu.
+    frame.contentDocument?.addEventListener("auxclick", (ev) => { if (ev.button === 1) onLink(ev); else ev.preventDefault(); }, true);
+    frame.contentDocument?.addEventListener("contextmenu", (ev) => bodyContextMenu(ev, frame), true);
+    // Clicks, scrolling and keys inside the message never reach the app's own document, so the
+    // link menu has to be closed from here too.
+    frame.contentDocument?.addEventListener("mousedown", () => closeMenus(), true);
+    frame.contentDocument?.addEventListener("scroll", () => closeMenus(), true);
+    frame.contentDocument?.addEventListener("wheel", () => closeMenus(), { passive: true });
+    frame.contentDocument?.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeMenus(); }, true);
+    // Switching to another window while the message has focus (a click on the menu itself keeps the app focused).
+    frame.contentWindow?.addEventListener("blur", () => setTimeout(() => { if (!document.hasFocus()) closeMenus(); }, 0));
+    if (typeof attachSmartSelection === "function") attachSmartSelection(frame, m);
     if (autoHeight) {
       const fit = () => {
         const doc = frame.contentDocument;
@@ -1608,6 +1627,41 @@ function askConfirm(title, body, okLabel) {
 function closeMenus() { document.querySelectorAll(".ctx-menu").forEach((m) => m.remove()); }
 
 /** items: { label, action, danger, icon, submenu: items[] } or { sep: true } */
+const ICON_LINK_OPEN = '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>';
+const ICON_COPY = '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>';
+const ICON_MAIL = '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>';
+function copyText(t, what = "Copied") {
+  navigator.clipboard?.writeText(t).then(() => toast(what), () => toast("Couldn't copy"));
+}
+// Right-click inside a message body: a small menu instead of WebView2's own (and never opening the link).
+function bodyContextMenu(ev, frame) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const doc = frame.contentDocument;
+  const fr = frame.getBoundingClientRect();
+  const x = fr.left + ev.clientX, y = fr.top + ev.clientY;
+  const a = ev.target.closest?.("a[href]");
+  const sel = doc?.getSelection();
+  const text = sel && !sel.isCollapsed ? sel.toString() : "";
+  const items = [];
+  if (a) {
+    const href = a.getAttribute("href") || "";
+    if (/^mailto:/i.test(href)) {
+      const addr = decodeURIComponent(href.slice(7).split("?")[0]);
+      items.push({ label: "New Message", icon: ICON_MAIL, action: () => openCompose({ to: addr }) });
+      items.push({ label: "Copy Email Address", icon: ICON_COPY, action: () => copyText(addr, "Address copied") });
+    } else if (/^https?:/i.test(href)) {
+      items.push({ label: "Open Link", icon: ICON_LINK_OPEN, action: () => openExternal(href) });
+      items.push({ label: "Copy Link", icon: ICON_COPY, action: () => copyText(href, "Link copied") });
+    }
+  }
+  if (text.trim()) {
+    if (items.length) items.push({ sep: true });
+    items.push({ label: "Copy", icon: ICON_COPY, action: () => copyText(text) });
+  }
+  if (items.length) showMenu(items, x, y);
+}
+
 function showMenu(items, x, y, parent = null) {
   if (!parent) closeMenus();
   const menu = el("div", "ctx-menu");
@@ -2349,6 +2403,7 @@ function openSettings() {
   renderTemplatesSettings();
   renderNotifySettings();
   loadAppInfo();
+  refreshCacheUsage();
   rememberFocus();
   $("settings").classList.remove("hidden");
   document.querySelector(".settings .tab.active")?.focus();
@@ -2584,16 +2639,66 @@ function fileKind(name, type) {
 const FILE_ICON = '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>';
 const IMG_ICON = '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-8 8"/>';
 
+const FILE_TYPES = [
+  [["pdf"], "#e5484d"],
+  [["doc", "docx", "rtf", "odt", "pages"], "#2f6fed"],
+  [["xls", "xlsx", "xlsm", "csv", "numbers", "ods"], "#1f9d55"],
+  [["ppt", "pptx", "key", "odp"], "#f76b15"],
+  [["zip", "rar", "7z", "gz", "tar", "tgz"], "#8e6c4a"],
+  [["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "avif", "svg", "tif", "tiff"], "#8e4ec6"],
+  [["mp3", "wav", "m4a", "aac", "flac", "ogg"], "#d6409f"],
+  [["mp4", "mov", "avi", "mkv", "webm", "wmv"], "#0f9fb5"],
+  [["ics"], "#f5a623"],
+  [["vcf"], "#6e56cf"],
+];
+function fileBadge(name, type) {
+  let ext = (name.includes(".") ? name.split(".").pop() : "").toLowerCase().slice(0, 4);
+  if (!ext && /^image\//.test(type || "")) ext = "img";
+  const hit = FILE_TYPES.find(([exts]) => exts.includes(ext));
+  return { ext: ext || "file", color: hit ? hit[1] : "#7c8594" };
+}
+const DOWNLOAD_ICON = '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>';
+// One attachment as a card: a coloured file-type badge, the name, and "PDF · 76 KB".
+function attachmentTile(a, { tag = "button", loading = false } = {}) {
+  const tile = el(tag, "att-tile" + (loading ? " loading" : ""));
+  if (tag === "button") tile.type = "button";
+  const { ext, color } = fileBadge(a.filename || "", a.content_type);
+  const badge = el("span", "att-badge", ext.toUpperCase());
+  badge.style.setProperty("--badge", color);
+  const info = el("span", "att-info");
+  info.append(el("span", "att-name", a.filename), el("span", "att-meta", loading ? "Loading…" : `${ext.toUpperCase()} · ${fmtSize(a.size || 0)}`));
+  tile.append(badge, info);
+  return tile;
+}
+
 function attachmentStrip(m) {
-  const box = el("div", "attachments");
+  const wrap = el("div", "attachments");
+  if (m.attachments.length > 1) {
+    const total = m.attachments.reduce((n, a) => n + (a.size || 0), 0);
+    const head = el("div", "att-summary");
+    head.append(el("span", "", `${m.attachments.length} attachments · ${fmtSize(total)}`));
+    const all = el("button", "link-btn att-all", "Save All");
+    all.type = "button";
+    all.addEventListener("click", () => saveAttachments(m, null));
+    head.append(all);
+    wrap.append(head);
+  }
+  const grid = el("div", "att-grid");
   m.attachments.forEach((a, i) => {
-    const chip = el("button", "att-chip");
-    chip.type = "button";
-    chip.title = `${a.filename} (${fmtSize(a.size)}). Click to preview, right-click for more`;
-    chip.innerHTML = `<svg viewBox="0 0 24 24">${fileKind(a.filename, a.content_type) === "image" ? IMG_ICON : FILE_ICON}</svg>`;
-    chip.append(el("span", "att-name", a.filename), el("span", "att-size", fmtSize(a.size)));
-    chip.addEventListener("click", () => previewAttachment(m, i));
-    chip.addEventListener("contextmenu", (ev) => {
+    const tile = attachmentTile(a, { tag: "div" });
+    tile.tabIndex = 0;
+    tile.setAttribute("role", "button");
+    tile.title = `${a.filename} (${fmtSize(a.size)}). Click to preview, right-click for more`;
+    const save = el("button", "att-action");
+    save.type = "button";
+    save.title = "Save to Downloads";
+    save.setAttribute("aria-label", `Save ${a.filename} to Downloads`);
+    save.innerHTML = `<svg viewBox="0 0 24 24">${DOWNLOAD_ICON}</svg>`;
+    save.addEventListener("click", (ev) => { ev.stopPropagation(); saveAttachments(m, i); });
+    tile.append(save);
+    tile.addEventListener("click", () => previewAttachment(m, i));
+    tile.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); previewAttachment(m, i); } });
+    tile.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
       showMenu([
         { label: "Preview", action: () => previewAttachment(m, i) },
@@ -2601,15 +2706,10 @@ function attachmentStrip(m) {
         { label: "Save to Downloads", action: () => saveAttachments(m, i) },
       ], ev.clientX, ev.clientY);
     });
-    box.append(chip);
+    grid.append(tile);
   });
-  if (m.attachments.length > 1) {
-    const all = el("button", "link-btn att-all", "Save All");
-    all.type = "button";
-    all.addEventListener("click", () => saveAttachments(m, null));
-    box.append(all);
-  }
-  return box;
+  wrap.append(grid);
+  return wrap;
 }
 
 async function saveAttachments(m, index) {
@@ -2696,10 +2796,9 @@ function renderComposeAttachments() {
   box.classList.toggle("hidden", !list.length);
   box.replaceChildren();
   list.forEach((a, i) => {
-    const chip = el("span", "att-chip in-compose" + (a.loading ? " loading" : ""));
-    chip.innerHTML = `<svg viewBox="0 0 24 24">${fileKind(a.filename, a.content_type) === "image" ? IMG_ICON : FILE_ICON}</svg>`;
-    chip.append(el("span", "att-name", a.filename), el("span", "att-size", a.loading ? "loading…" : fmtSize(a.size)));
-    const x = el("button", "att-remove", "×");
+    const chip = attachmentTile(a, { tag: "span", loading: a.loading });
+    chip.classList.add("in-compose");
+    const x = el("button", "att-action att-remove", "×");
     x.type = "button";
     x.title = "Remove";
     x.addEventListener("click", () => { composeCtx.attachments.splice(i, 1); composeCtx.dirty = true; renderComposeAttachments(); });
@@ -3222,9 +3321,35 @@ window.__TAURI__.event.listen("net-status", (ev) => {
   if (online && was) { toast("Back online"); checkMail(); }
 });
 
+function fmtBytes(n) {
+  if (!n) return "Empty";
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
+}
+async function refreshCacheUsage() {
+  $("cache-limit").value = String(prefs?.offline_cache_mb ?? 500);
+  try {
+    const u = await invoke("cache_usage");
+    if (!u) return;
+    $("cache-mail-size").textContent = u.limit ? `${fmtBytes(u.mail)} of ${fmtBytes(u.limit)}` : fmtBytes(u.mail);
+    $("cache-mail-meter").style.width = u.limit ? `${Math.min(100, (u.mail / u.limit) * 100)}%` : "0";
+    $("cache-mail-meter").parentElement.classList.toggle("hidden", !u.limit);
+    $("cache-web-size").textContent = fmtBytes(u.web);
+  } catch {}
+}
+$("cache-limit").addEventListener("change", async () => {
+  await savePref("offline_cache_mb", Number($("cache-limit").value));
+  setTimeout(refreshCacheUsage, 600);
+});
 $("btn-clear-cache").addEventListener("click", async () => {
-  if (!(await askConfirm("Clear saved mail?", "Mail saved on this PC for offline reading is removed. Nothing changes in your iCloud mailbox.", "Clear"))) return;
-  try { await invoke("clear_offline_cache"); toast("Saved mail cleared"); } catch (e) { toast(String(e)); }
+  if (!(await askConfirm("Clear saved mail?", "Mail and contacts saved on this PC for offline reading are removed, for every account. Nothing changes in your mailbox.", "Clear"))) return;
+  try { await invoke("clear_all_offline_cache"); toast("Saved mail cleared"); } catch (e) { toast(String(e)); }
+  refreshCacheUsage();
+});
+$("btn-clear-web-cache").addEventListener("click", async () => {
+  try { await invoke("clear_web_cache"); toast("Image cache cleared"); } catch (e) { toast(String(e)); }
+  refreshCacheUsage();
 });
 
 // ---------- contacts and address autocomplete ----------
@@ -4085,6 +4210,21 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.28.1", ["The blue unread dot now lines up with the middle of the sender's name on Windows fonts, not just near it"]],
+  ["0.28.0", ["Browser code fill was removed. Halcyon Mail takes away its browser registration and files by itself; remove the Halcyon Mail Code Fill extension from your browser's extensions page",
+    "The blue unread dot lines up with the sender's name at every list density"]],
+  ["0.26.4", ["The link menu closes when you click anywhere else, scroll, press Esc or switch windows"]],
+  ["0.26.3", ["Right-clicking a link no longer opens it: you get Open Link and Copy Link instead (New Message and Copy Email Address for email links), and Copy for selected text",
+    "Code notifications show one copy button: on Windows 11 that's Windows' own Copy chip; Halcyon adds its Copy code button only on Windows 10"]],
+  ["0.26.2", ["The paperclip shows only for mail with a real attachment (pictures inside a message no longer count), and lines up with the date"]],
+  ["0.26.1", ["Mail with attachments shows a paperclip next to the date in the message list",
+    "Attachment cards have even spacing, a fixed width with the Save button beside the name, and a gap before the message"]],
+  ["0.26.0", ["Choose how much space saved mail may use (Settings › Viewing › Offline); the oldest saved messages make room first",
+    "See how much space saved mail and the image cache use, and clear either one (Settings › Viewing › Storage)",
+    "New attachment cards with a coloured file-type badge and a Save button"]],
+  ["0.25.0", ["Highlight a tracking number to track the shipment (UPS, FedEx, USPS, DHL); highlight an address, date or phone number for Open in Maps, Add to Calendar or Call",
+    "Sign-in codes show at the top of the message with a Copy button, and on the Windows notification too",
+    "Shipping emails get a package card with the carrier and a Track button"]],
   ["0.24.1", ["Fixed: panel sizes, the Welcome dialog and other settings could be forgotten when the app closed. They are now also saved to a file on your PC"]],
   ["0.24.0", ["What's New no longer pops up by itself; find it under Settings › About",
     "Removed the \"Use less memory in the background\" option: the window now stays ready in the background",

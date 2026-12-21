@@ -388,10 +388,26 @@
           <div class="group">
             <label class="setting"><span>Keep recent mail on this PC for offline reading</span>
               <input type="checkbox" class="switch" data-pref="offline_cache" /></label>
-            <div class="setting"><span>Saved mail and contacts</span>
-              <button id="btn-clear-cache" class="btn secondary small-btn" type="button">Clear Saved Mail</button></div>
+            <label class="setting"><span>Space for saved mail</span>
+              <select id="cache-limit">
+                <option value="100">100 MB</option>
+                <option value="250">250 MB</option>
+                <option value="500">500 MB</option>
+                <option value="1024">1 GB</option>
+                <option value="2048">2 GB</option>
+                <option value="5120">5 GB</option>
+                <option value="0">No limit</option>
+              </select></label>
           </div>
-          <p class="hint">Halcyon Mail keeps your folder list, the newest messages in each mailbox and the messages you've opened (up to 400 per mailbox) in your Windows user folder, so it starts instantly and you can read mail without a connection. Signing out removes it.</p>
+          <p class="hint">Halcyon Mail keeps your folder list, the newest messages in each mailbox and the messages you've opened in your Windows user folder, so it starts instantly and you can read mail without a connection. When saved mail reaches the space above, the oldest saved messages are removed first. Signing out removes an account's saved mail.</p>
+          <h3>Storage</h3>
+          <div class="group">
+            <div class="setting cache-row"><span><span class="cache-name">Saved mail and contacts</span><span class="cache-size" id="cache-mail-size"></span><span class="cache-meter"><span id="cache-mail-meter"></span></span></span>
+              <button id="btn-clear-cache" class="btn secondary small-btn" type="button">Clear</button></div>
+            <div class="setting cache-row"><span><span class="cache-name">Images and opened attachments</span><span class="cache-size" id="cache-web-size"></span></span>
+              <button id="btn-clear-web-cache" class="btn secondary small-btn" type="button">Clear</button></div>
+          </div>
+          <p class="hint">Clearing never changes anything in your mailbox, and your settings and sign-ins are kept. Cleared mail and images download again when you open them.</p>
           <h3>Contacts</h3>
           <div class="group">
             <div class="setting"><span id="contacts-status">Suggestions come from iCloud Contacts and people you've emailed.</span>
@@ -525,6 +541,7 @@
   <script src="extras.js"></script>
   <script src="calendar.js"></script>
   <script src="contacts.js"></script>
+  <script src="smart.js"></script>
   <div id="print-root" aria-hidden="true"></div>
 </body>
 </html>

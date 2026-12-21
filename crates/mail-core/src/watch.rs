@@ -8,7 +8,7 @@ use async_imap::types::Fetch;
 use futures::TryStreamExt;
 
 use crate::account::Account;
-use crate::imap::{Session, connect, summary_from};
+use crate::imap::{Session, connect, mark_attachments, summary_from};
 use crate::model::MessageSummary;
 
 /// What the watcher reports.
@@ -107,6 +107,7 @@ where
         *last_uid = Some(max);
     }
     new.retain(|m| !m.seen);
+    mark_attachments(&mut session, &mut new).await;
     new.sort_by(|a, b| b.uid.cmp(&a.uid));
     if !new.is_empty() {
         on_event(WatchEvent::NewMail(new));

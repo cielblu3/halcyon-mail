@@ -773,3 +773,79 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus-visib
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0s !important; transition-duration: .01ms !important; }
 }
+
+/* ---------- 0.25: smart actions ---------- */
+.smart-pop { position: fixed; z-index: 960; display: flex; gap: 2px; padding: 4px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 8px 28px rgba(0,0,0,.18), 0 1px 3px rgba(0,0,0,.08); animation: menu-in .14s cubic-bezier(.2,.8,.2,1); }
+.smart-btn { display: flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.smart-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.smart-btn.icon-only { padding: 6px 8px; color: var(--muted); }
+.smart-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.smart-card { display: flex; align-items: center; gap: 14px; margin: 12px 24px 0; padding: 12px 16px; border-radius: 12px; background: var(--accent-soft); animation: appear-up .24s cubic-bezier(.2,.8,.2,1) backwards; }
+.smart-card > svg { width: 26px; height: 26px; flex: none; fill: none; stroke: var(--accent); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.smart-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.smart-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.otp-code { font-size: 22px; font-weight: 700; letter-spacing: .08em; font-variant-numeric: tabular-nums; user-select: text; }
+.pkg-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.pkg-row { display: flex; align-items: center; gap: 10px; }
+.pkg-carrier { font-weight: 700; font-size: 13px; min-width: 44px; }
+.pkg-number { flex: 1; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; user-select: text; overflow: hidden; text-overflow: ellipsis; }
+.conv-card .smart-card { margin: 8px 0 4px; }
+
+/* ---------- 0.26: attachment cards + storage ---------- */
+.attachments { display: block; padding: 12px 24px 0; }
+.att-summary { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.att-summary .att-all { margin-left: 0; font-size: 12px; }
+.att-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
+.att-tile { position: relative; display: flex; align-items: center; gap: 11px; min-width: 0; padding: 9px 12px 9px 9px; border-radius: 12px; background: var(--sidebar); border: 1px solid var(--border); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: border-color .15s, box-shadow .2s, transform .2s cubic-bezier(.2,.8,.2,1), background .15s; animation: appear-up .22s cubic-bezier(.2,.8,.2,1) backwards; }
+.att-tile:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); box-shadow: 0 4px 14px rgba(0,0,0,.08); transform: translateY(-1px); }
+.att-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.att-tile:active { transform: none; }
+.att-badge { --badge: #7c8594; position: relative; flex: none; width: 34px; height: 40px; border-radius: 6px 11px 6px 6px; background: var(--badge); color: #fff; font-size: 9.5px; font-weight: 800; letter-spacing: .02em; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 6px; box-shadow: inset 0 -1px 0 rgba(0,0,0,.12); }
+.att-badge::after { content: ""; position: absolute; top: 0; right: 0; width: 11px; height: 11px; border-bottom-left-radius: 4px; background: linear-gradient(225deg, var(--sidebar) 50%, rgba(255,255,255,.45) 50%); }
+.att-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.att-tile .att-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-meta { font-size: 11.5px; color: var(--muted); }
+.att-action { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; transition: opacity .15s, background .15s, color .15s; font-size: 17px; line-height: 1; padding: 0; }
+.att-action svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.att-tile:hover .att-action, .att-tile:focus-within .att-action, .att-action:focus-visible { opacity: 1; }
+.att-action:hover { background: var(--accent-soft); color: var(--accent); }
+.att-tile.in-compose { cursor: default; width: 230px; animation: none; }
+.att-tile.in-compose:hover { transform: none; box-shadow: none; }
+.att-tile.in-compose .att-action { opacity: 1; }
+.att-tile.in-compose .att-remove:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.att-tile.loading { opacity: .65; }
+.att-tile.loading .att-badge { animation: att-pulse 1.1s ease-in-out infinite; }
+@keyframes att-pulse { 50% { opacity: .55; } }
+.c-attachments { gap: 8px; }
+.conv-card .attachments { padding: 10px 0 0; }
+.cache-row > span:first-child { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.cache-size { font-size: 12px; color: var(--muted); }
+.cache-meter { display: block; height: 4px; width: min(260px, 100%); border-radius: 2px; background: var(--border); overflow: hidden; margin-top: 2px; }
+.cache-meter > span { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 2px; transition: width .5s cubic-bezier(.2,.8,.2,1); }
+@media (prefers-reduced-motion: reduce) { .att-tile, .att-tile:hover { transition: none; transform: none; animation: none; } }
+
+/* ---------- 0.26.1: even attachment spacing ---------- */
+.reader > .attachments { padding: 14px 24px 0; }
+.att-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 264px)); gap: 10px; }
+.att-tile { padding: 10px; gap: 12px; min-height: 60px; box-sizing: border-box; }
+.att-badge { width: 32px; height: 40px; padding-bottom: 5px; }
+.att-info { justify-content: center; gap: 3px; }
+.att-tile .att-name, .att-meta { line-height: 1.25; }
+.att-action { opacity: .5; margin-left: -2px; }
+.att-tile:hover .att-action, .att-tile:focus-within .att-action { opacity: 1; }
+.reader > .body-frame:not(.msg-head + .body-frame) { margin-top: 14px; }
+.row .clip-icon { flex: none; align-self: baseline; display: inline-flex; color: var(--muted); margin-right: -4px; }
+.row .clip-icon svg { position: relative; top: 2px; }
+.row .clip-icon svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.row.selected .clip-icon { color: rgba(255, 255, 255, .85); }
+
+/* ---------- 0.28.1: unread dot sits on the sender's text baseline, raised to the middle of the letters ---------- */
+.row.unread::before { content: none; }
+.row.unread .top::before {
+  content: ""; flex: none; align-self: baseline; width: 8px; height: 8px;
+  margin: 0 -2px 0 -14px;            /* takes no room: -14 + 8 + -2 + gap 8 = 0 */
+  font-size: 14px;                   /* same size as the sender, so cap/ex match its letters */
+  transform: translateY(calc(4px - (1cap + 1ex) / 4));
+  border-radius: 50%; background: var(--accent);
+}
+.row.selected.unread .top::before { background: #fff; }

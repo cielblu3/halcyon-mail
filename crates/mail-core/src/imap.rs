@@ -339,7 +339,45 @@ pub(crate) fn summary_from(f: &Fetch) -> Option<MessageSummary> {
         in_reply_to,
         references,
         to,
+        has_attachments: false,
     })
+}
+
+
+/// True when the message structure has a real attachment: a part marked as an attachment, an
+/// attached email, or a file part. Pictures shown inside the message (with a Content-ID) and the
+/// text/HTML bodies don't count.
+pub(crate) fn has_real_attachment(b: &async_imap::imap_proto::BodyStructure<'_>) -> bool {
+    use async_imap::imap_proto::BodyStructure as B;
+    let disp = |c: &async_imap::imap_proto::BodyContentCommon<'_>| c.disposition.as_ref().map(|d| d.ty.to_ascii_lowercase());
+    match b {
+        B::Multipart { bodies, .. } => bodies.iter().any(has_real_attachment),
+        B::Message { .. } => true,
+        B::Text { common, .. } => disp(common).as_deref() == Some("attachment"),
+        B::Basic { common, other, .. } => {
+            let sub = common.ty.subtype.to_ascii_lowercase();
+            if sub.ends_with("signature") || sub == "pgp-encrypted" { return false; }
+            if disp(common).as_deref() == Some("attachment") { return true; }
+            // Inline pictures referenced from the HTML carry a Content-ID.
+            other.id.is_none()
+        }
+    }
+}
+
+/// Fills in `has_attachments` from BODYSTRUCTURE, as a separate request so a server reply the
+/// parser can't read never stops the list from loading.
+pub(crate) async fn mark_attachments(s: &mut Session, msgs: &mut [MessageSummary]) {
+    if msgs.is_empty() { return; }
+    let set = uid_set(&msgs.iter().map(|m| m.uid).collect::<Vec<_>>());
+    let Ok(stream) = s.uid_fetch(&set, "(UID BODYSTRUCTURE)").await else { return };
+    let Ok(fetches) = stream.try_collect::<Vec<Fetch>>().await else { return };
+    let found: std::collections::HashMap<u32, bool> = fetches
+        .iter()
+        .filter_map(|f| Some((f.uid?, f.bodystructure().is_some_and(has_real_attachment))))
+        .collect();
+    for m in msgs.iter_mut() {
+        if let Some(v) = found.get(&m.uid) { m.has_attachments = *v; }
+    }
 }
 
 /// Quotes text for an IMAP SEARCH: removes line breaks and escapes `"` and `\\`.
@@ -491,6 +529,7 @@ impl ImapClient {
                 let mut fetches = fetches;
                 fetches.sort_by(|a, b| b.message.cmp(&a.message));
                 messages = fetches.iter().filter_map(summary_from).collect();
+                mark_attachments(s, &mut messages).await;
             }
             Ok::<_, anyhow::Error>(MessagePage { folder: folder.to_string(), total, page, page_size, messages })
         }.await)
@@ -705,6 +744,7 @@ impl ImapClient {
                 .try_collect()
                 .await?;
             let mut out: Vec<MessageSummary> = fetches.iter().filter_map(summary_from).collect();
+            mark_attachments(s, &mut out).await;
             out.sort_by(|a, b| b.uid.cmp(&a.uid));
             Ok::<_, anyhow::Error>(out)
         }.await)
@@ -869,6 +909,39 @@ impl ImapClient {
                 let _ = s.logout().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::has_real_attachment;
+    use async_imap::imap_proto::{AttributeValue, Response};
+    fn check(bs: &str) -> bool {
+        let line = format!("* 1 FETCH (UID 5 BODYSTRUCTURE {bs})\r\n");
+        let (_, r) = Response::parse(line.as_bytes()).expect("parses");
+        let Response::Fetch(_, attrs) = r else { panic!("not a fetch") };
+        attrs.iter().find_map(|a| if let AttributeValue::BodyStructure(b) = a { Some(has_real_attachment(b)) } else { None }).unwrap()
+    }
+    const TEXT: &str = r#"("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1 NIL NIL NIL NIL)"#;
+    const HTML: &str = r#"("text" "html" ("charset" "utf-8") NIL NIL "quoted-printable" 100 4 NIL NIL NIL NIL)"#;
+    #[test]
+    fn html_with_inline_pictures_is_not_an_attachment() {
+        let img = r#"("image" "png" ("name" "logo.png") "<logo@x>" NIL "base64" 2000 NIL ("inline" ("filename" "logo.png")) NIL NIL)"#;
+        let bs = format!(r#"(({TEXT}{HTML} "alternative" ("boundary" "a") NIL NIL NIL){img}{img} "related" ("boundary" "b") NIL NIL NIL)"#);
+        assert!(!check(&bs));
+        // Wrapped in multipart/mixed as some shops send it: still no attachment.
+        assert!(!check(&format!(r#"({bs} "mixed" ("boundary" "c") NIL NIL NIL)"#)));
+        assert!(!check(&format!(r#"(({TEXT}{HTML} "alternative" ("boundary" "a") NIL NIL NIL) "mixed" ("boundary" "c") NIL NIL NIL)"#)));
+    }
+    #[test]
+    fn files_are_attachments() {
+        let pdf = r#"("application" "pdf" ("name" "Receipt.pdf") NIL NIL "base64" 77000 NIL ("attachment" ("filename" "Receipt.pdf")) NIL NIL)"#;
+        assert!(check(&format!(r#"({HTML}{pdf} "mixed" ("boundary" "c") NIL NIL NIL)"#)));
+        let pic = r#"("image" "jpeg" ("name" "IMG_1.jpg") NIL NIL "base64" 90000 NIL NIL NIL NIL)"#;
+        assert!(check(&format!(r#"({TEXT}{pic} "mixed" ("boundary" "c") NIL NIL NIL)"#)));
+        let sig = r#"("application" "pkcs7-signature" ("name" "smime.p7s") NIL NIL "base64" 4000 NIL ("attachment" ("filename" "smime.p7s")) NIL NIL)"#;
+        assert!(!check(&format!(r#"({TEXT}{sig} "signed" ("boundary" "c") NIL NIL NIL)"#)));
+        assert!(!check(TEXT));
     }
 }
 

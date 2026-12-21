@@ -27,6 +27,10 @@ pub struct MessageSummary {
     pub in_reply_to: Vec<String>,
     pub references: Vec<String>,
     pub to: String,
+    /// Likely has attachments (a multipart/mixed message, or Outlook's X-MS-Has-Attach), judged from
+    /// the headers alone so the list needs no extra download.
+    #[serde(default)]
+    pub has_attachments: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
