@@ -31,6 +31,7 @@ function composeAccount(message) {
 async function invoke(cmd, args = {}) {
   if (!ACCOUNT_CMDS.has(cmd)) return rawInvoke(cmd, args);
   args = { ...args };
+  if (args.uid < 0) throw "This message is still being saved to Sent. Try again in a moment.";
   if (args.folder === ALL) {
     args.folder = "INBOX";
     if (cmd === "list_messages" || cmd === "search_messages" || cmd === "offline_search") {
@@ -1062,8 +1063,14 @@ function avatar(addr) {
 /** Opens a list row: a single message, or a whole conversation. */
 function openRow(uid, opts = {}) {
   const row = state.rowOf.get(uid);
-  if (row && row.members.length > 1) return openConversation(row, opts);
+  if (row && (row.members.length > 1 || hasSentReplies(row))) return openConversation(row, opts);
   return openMessage(uid, opts);
+}
+
+/** One message in the list, but you answered it: it opens as a conversation with your replies. */
+function hasSentReplies(row) {
+  return settings.conversations && state.folder !== ALL && !isDraftsFolder(state.folder)
+    && !!sentIndex.folder && sentIndex.folder !== state.folder && sentFor(row.members).length > 0;
 }
 
 async function openConversation(row, opts = {}) {
@@ -1126,9 +1133,15 @@ function renderConversation(row, items) {
   const box = el("div", "conv");
   box.id = "conv";
   const expandFirst = new Set([items[0].summary.uid + ":" + items[0].folder]);
+  const newest = items.find((i) => i.latest);
+  if (row.members.length === 1) expandFirst.add(newest.summary.uid + ":" + newest.folder);
   for (const it of items) if (!it.summary.seen) expandFirst.add(it.summary.uid + ":" + it.folder);
   for (const it of items) box.append(convCard(it, expandFirst.has(it.summary.uid + ":" + it.folder)));
   $("reader").replaceChildren(head, box);
+  // The toolbar's Reply and Forward answer the newest received message, even while it is collapsed under your own reply.
+  if (!expandFirst.has(newest.summary.uid + ":" + newest.folder)) {
+    loadDetail(newest).then((d) => { if (d && box.isConnected && !state.current) state.current = d; });
+  }
 }
 
 function convCard(it, expanded) {
@@ -1173,10 +1186,10 @@ function convCard(it, expanded) {
 }
 
 /** Adds a card to the open conversation at its place by date, without redrawing the others. */
-function insertConvCard(it) {
+function insertConvCard(it, expanded = false) {
   const box = $("conv");
-  if (!box) return;
-  const card = convCard(it, false);
+  if (!box || [...box.children].some((c) => c.dataset.key === `${it.folder}:${it.summary.uid}`)) return;
+  const card = convCard(it, expanded);
   card.classList.add("arrive");
   const t = Number(card.dataset.time);
   const after = [...box.children].find((c) => Number(c.dataset.time) < t);
@@ -1200,9 +1213,54 @@ function loadSentIndex() {
   if (!sent) return Promise.resolve();
   sentIndex.folder = sent;
   sentIndex.loading = invoke("recent_headers", { folder: sent, count: SENT_INDEX_SIZE })
-    .then((msgs) => { sentIndex.msgs = Array.isArray(msgs) ? msgs : []; sentIndex.ready = true; prefetchSentForRows(state.rows.slice(0, 15)); })
+    .then((msgs) => {
+      if (sentIndex.folder !== sent) return;
+      sentIndex.msgs = adoptJustSent(Array.isArray(msgs) ? msgs : []);
+      sentIndex.ready = true; 
+      prefetchSentForRows(state.rows.slice(0, 15));
+    })
     .catch(() => {});
   return sentIndex.loading;
+}
+
+// A message you just sent shows up at once, from the copy we already have. Until the server's
+// Sent list includes it, it has a negative uid and carries its own body (_detail).
+let justSentSeq = 0;
+
+function showJustSent(d) {
+  if (!sentIndex.folder) return;
+  d.uid = -(++justSentSeq);
+  d.folder = sentIndex.folder;
+  const s = { uid: d.uid, from: d.from, to: d.to.join(", "), subject: d.subject, date: d.date, seen: true, flagged: false, size: 0,
+    message_id: d.message_id, in_reply_to: [], references: d.references, has_attachments: d.attachments.length > 0, _detail: d, _sentAt: Date.now() };
+  sentIndex.msgs.unshift(s);
+  const row = state.multi.size <= 1 && state.selected != null ? state.rowOf.get(state.selected) : null;
+  if (!row || sentIndex.folder === state.folder || !settings.conversations || state.folder === ALL || !sentFor(row.members).includes(s)) return;
+  if ($("conv")) insertConvCard({ folder: sentIndex.folder, summary: s, sent: true }, true);
+  else openConversation(row, { keepAnchor: true, noMarkRead: true });
+}
+
+/** Merges messages we just sent into a fresh Sent list: once listed, they take on their real uid. */
+function adoptJustSent(msgs) {
+  for (const s of sentIndex.msgs.filter((m) => m.uid < 0)) {
+    const sameMail = (m) => (bareId(m.message_id) && bareId(m.message_id) === bareId(s.message_id))
+      // Some servers give the message a new id on the way out.
+      || (m.subject === s.subject && m.to === s.to && Math.abs(Date.parse(m.date) - Date.parse(s.date)) < 5000);
+    const i = msgs.findIndex(sameMail);
+    if (i < 0) {
+      if (Date.now() - s._sentAt < 10 * 60_000) msgs.unshift(s);
+      continue;
+    }
+    const d = s._detail;
+    const oldKey = `${sentIndex.folder}:${s.uid}`;
+    delete s._detail;
+    d.uid = msgs[i].uid;
+    msgs[i] = Object.assign(s, msgs[i]);
+    const key = `${sentIndex.folder}:${s.uid}`;
+    remember(key, d);
+    for (const c of document.querySelectorAll("#conv .conv-card")) if (c.dataset.key === oldKey) c.dataset.key = key;
+  }
+  return msgs;
 }
 
 /** Sent messages that belong to a conversation (they reply to it, or it replies to them). */
@@ -1242,11 +1300,12 @@ async function lookupOlderSent(row, items) {
 }
 
 async function loadDetail(it) {
+  if (it.summary._detail) return it.summary._detail;
   const key = `${it.folder}:${it.summary.uid}`;
   let d = state.details.get(key);
   if (d) return d;
   try {
-    d = await invoke("get_message", { folder: it.folder, uid: it.summary.uid });
+    d = await invoke("get_message", { folder: it.folder, uid: it.summary.uid, messageId: it.summary.message_id || null });
     remember(key, d);
     return d;
   } catch (e) {
@@ -1275,7 +1334,7 @@ async function openMessage(uid, opts = {}) {
     const s0 = summary(uid);
     if (s0) renderPlaceholder(s0);
     try {
-      detail = await invoke("get_message", { folder, uid });
+      detail = await invoke("get_message", { folder, uid, messageId: s0?.message_id || null });
       remember(key, detail);
     } catch (e) {
       if (state.selected === uid) $("reader").replaceChildren(el("div", "empty", String(e)));
@@ -1317,19 +1376,39 @@ function renderPlaceholder(s) {
 
 // ---------- prefetch: download likely-next messages in the background ----------
 
-const PREFETCH_MAX_SIZE = 600 * 1024; // skip big messages (attachments) to save bandwidth
+const PREFETCH_SMALL = 600 * 1024;           // fetched together
+const PREFETCH_MAX_SIZE = 8 * 1024 * 1024;   // up to this size (long mails with pictures) one by one, after the small ones
+const bigPrefetch = { queue: [], busy: false };
+
+/** Asks Rust to download these messages ({ uid, size }) in the background. */
+function prefetchBodies(folder, msgs) {
+  const small = msgs.filter((m) => m.size < PREFETCH_SMALL).map((m) => m.uid);
+  if (small.length) invoke("prefetch", { folder, uids: small }).catch(() => {});
+  // Newest request first: what you are looking at now matters more than what you passed by.
+  const big = msgs.filter((m) => m.size >= PREFETCH_SMALL && m.size < PREFETCH_MAX_SIZE).slice(0, 4).map((m) => ({ folder, uid: m.uid, acct: state.acct }));
+  if (!big.length) return;
+  const same = (a, b) => a.uid === b.uid && a.folder === b.folder && a.acct === b.acct;
+  bigPrefetch.queue = [...big, ...bigPrefetch.queue.filter((q) => !big.some((b) => same(b, q)))].slice(0, 12);
+  runBigPrefetch();
+}
+
+async function runBigPrefetch() {
+  if (bigPrefetch.busy) return;
+  bigPrefetch.busy = true;
+  while (bigPrefetch.queue.length) {
+    const { folder, uid, acct } = bigPrefetch.queue.shift();
+    if (acct !== state.acct || state.details.has(`${folder}:${uid}`)) continue;
+    await invoke("prefetch", { folder, uids: [uid] }).catch(() => {});
+  }
+  bigPrefetch.busy = false;
+}
 
 function prefetchUids(folder, uids) {
   const p = state.pages.get(folder);
   if (!p) return;
-  const want = uids.filter((u) => {
-    if (state.details.has(`${folder}:${u}`)) return false;
-    const m = p.messages.find((x) => x.uid === u);
-    return m && m.size < PREFETCH_MAX_SIZE;
-  });
-  if (!want.length) return;
+  const want = uids.filter((u) => !state.details.has(`${folder}:${u}`)).map((u) => p.messages.find((x) => x.uid === u)).filter(Boolean);
   // Rust keeps the parsed bodies; get_message then answers from memory.
-  invoke("prefetch", { folder, uids: want }).catch(() => {});
+  prefetchBodies(folder, want);
 }
 
 function prefetchAround(uid) {
@@ -1349,11 +1428,9 @@ function prefetchTop(folder) {
 /** Downloads Sent messages (your replies) in the background so conversations open with them ready. */
 function prefetchSentBodies(summaries) {
   if (!sentIndex.folder) return;
-  const uids = summaries
-    .filter((s) => s.size < PREFETCH_MAX_SIZE && !state.details.has(`${sentIndex.folder}:${s.uid}`))
-    .map((s) => s.uid);
+  const want = summaries.filter((s) => s.uid > 0 && !state.details.has(`${sentIndex.folder}:${s.uid}`));
   // Rust skips what it already holds, so repeating this costs nothing.
-  if (uids.length) invoke("prefetch", { folder: sentIndex.folder, uids: uids.slice(0, 20) }).catch(() => {});
+  prefetchBodies(sentIndex.folder, want.slice(0, 20));
 }
 
 /** Your replies in the conversations of these list rows, fetched ahead of opening them. */
@@ -1378,6 +1455,12 @@ function renderMessage(m) {
   if (qr) $("reader").append(qr);
 }
 
+/** Whether remote pictures may load for this message. */
+function remoteAllowed(m) {
+  const sender = emailOf(m.from);
+  return !!settings.loadRemoteImages || (!!sender && (settings.imageSenders || []).includes(sender)) || state.allowImagesFor === `${m.folder}:${m.uid}`;
+}
+
 /** Attachments, notices and the sandboxed body of one message. */
 function messageParts(m, rerender, autoHeight) {
   const parts = [];
@@ -1397,8 +1480,7 @@ function messageParts(m, rerender, autoHeight) {
   const cleaned = m.html && settings.blockTrackers ? stripTrackers(m.html) : { html: m.html, count: 0 };
   const hasRemote = !!cleaned.html && REMOTE_RE.test(cleaned.html);
   const sender = emailOf(m.from);
-  const senderTrusted = !!sender && (settings.imageSenders || []).includes(sender);
-  const allowRemote = settings.loadRemoteImages || senderTrusted || state.allowImagesFor === `${m.folder}:${m.uid}`;
+  const allowRemote = remoteAllowed(m);
   if (hasRemote && !allowRemote) {
     const bar = el("div", "image-bar");
     const note = [];
@@ -1430,7 +1512,12 @@ function messageParts(m, rerender, autoHeight) {
   const base = `${csp}<style>body{font-family:"Segoe UI",system-ui,sans-serif;font-size:${Number(settings.fontSize)}px;line-height:1.5;color:#1d1d1f;margin:${autoHeight ? "4px 4px 12px" : "20px 24px"};word-wrap:break-word}img{max-width:100%;height:auto}pre{white-space:pre-wrap;font:inherit}blockquote{border-left:3px solid #c7c7cc;margin:0;padding-left:12px;color:#555}a{color:#0071e3}</style>`;
   const body = cleaned.html ?? `<pre>${linkify(escapeHtml(m.text || ""))}</pre>`;
   frame.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8">${base}</head><body>${body}</body></html>`;
-  frame.addEventListener("load", () => {
+  // Set up as soon as the text is there. The "load" event waits for every remote picture, which
+  // kept long messages squeezed into a small box (or links dead) until the slowest one arrived.
+  let ready = false;
+  const setUp = () => {
+    if (ready) return;
+    ready = true;
     const onLink = (ev) => {
       const a = ev.target.closest?.("a[href]");
       if (!a) return;
@@ -1460,9 +1547,18 @@ function messageParts(m, rerender, autoHeight) {
       };
       fit();
       for (const img of frame.contentDocument?.images || []) img.addEventListener("load", fit);
+      frame.addEventListener("load", fit);
       setTimeout(fit, 300);
     }
-  });
+  };
+  const watch = () => {
+    if (ready || !frame.isConnected) return;
+    const doc = frame.contentDocument;
+    if (doc?.URL === "about:srcdoc" && doc.readyState !== "loading") setUp();
+    else setTimeout(watch, 8);
+  };
+  setTimeout(watch, 0);
+  frame.addEventListener("load", setUp);
   parts.push(frame);
   return parts;
 }
@@ -1844,7 +1940,7 @@ function applySignature() {
 function quote(m) {
   if (!settings.quoteReplies) return "";
   return `<div><br></div><div>On ${escapeHtml(longDate(m.date))}, ${escapeHtml(m.from)} wrote:</div>` +
-    `<blockquote type="cite" style="margin:0 0 0 .8ex;border-left:2px solid #c7c7cc;padding-left:1ex;color:#555">${textToHtml(m.text)}</blockquote>`;
+    quotedBody(m);
 }
 
 function reply(all) {
@@ -1878,7 +1974,7 @@ function forward() {
     subject: /^fwd?:/i.test(m.subject) ? m.subject : "Fwd: " + m.subject,
     html: "<div><br></div>" + signatureBlock() +
       `<div><br></div><div>---------- Forwarded message ----------</div><div>${textToHtml(head)}</div><div><br></div>` +
-      `<blockquote type="cite" style="margin:0 0 0 .8ex;border-left:2px solid #c7c7cc;padding-left:1ex">${textToHtml(m.text)}</blockquote>`,
+      quotedBody(m),
   });
 }
 
@@ -1889,7 +1985,7 @@ function editDraft(m) {
     to: m.to.join(", "),
     cc: m.cc.join(", "),
     subject: m.subject === "(no subject)" ? "" : m.subject,
-    html: m.html ?? textToHtml(m.text),
+    html: m.html ? editorHtml(m.html, !!settings.loadRemoteImages) : textToHtml(m.text),
     draftId: m.message_id || null,
     savedOnServer: true,
     from: emailOf(m.from),
@@ -1947,8 +2043,7 @@ function buildPrintLayout(m) {
   head.append(dl);
   const body = el("div", "print-body");
   const shadow = body.attachShadow({ mode: "open" });
-  const sender = emailOf(m.from);
-  const allowRemote = settings.loadRemoteImages || (!!sender && (settings.imageSenders || []).includes(sender)) || state.allowImagesFor === `${m.folder}:${m.uid}`;
+  const allowRemote = remoteAllowed(m);
   let html = m.html && settings.blockTrackers ? stripTrackers(m.html).html : m.html;
   if (html && !allowRemote) {
     const doc = new DOMParser().parseFromString(html, "text/html");
@@ -2070,7 +2165,7 @@ function collectMessage() {
     bcc: [$("c-bcc").value],
     subject: $("c-subject").value,
     body: editor.innerText,
-    html: editor.innerHTML,
+    html: releaseRemote(editor.innerHTML),
     in_reply_to: composeCtx.inReplyTo || null,
     references: composeCtx.references || [],
     from_name: settings.fromName || null,
@@ -2218,9 +2313,11 @@ $("compose-form").addEventListener("submit", async (ev) => {
     $("compose-error").classList.remove("hidden");
     return;
   }
-  const total = (composeCtx.attachments || []).reduce((n, a) => n + (a.size || 0), 0);
+  // Pictures inside the message count too (they are base64 text in the HTML).
+  const pictures = (message.html.match(/src="data:image\/[^"]*/g) || []).reduce((n, u) => n + u.length * 0.75, 0);
+  const total = (composeCtx.attachments || []).reduce((n, a) => n + (a.size || 0), 0) + pictures;
   if (total > ICLOUD_ATTACH_LIMIT) {
-    $("compose-error").textContent = `Attachments add up to ${fmtSize(total)}. iCloud Mail accepts up to 20 MB per message.`;
+    $("compose-error").textContent = `Attachments and pictures add up to ${fmtSize(total)}. iCloud Mail accepts up to 20 MB per message.`;
     $("compose-error").classList.remove("hidden");
     return;
   }
@@ -2265,6 +2362,11 @@ function showUndo(id, delay) {
     tick();
   }, 1000);
 }
+
+window.__TAURI__.event.listen("message-sent", (ev) => {
+  const { account, message } = ev.payload;
+  if ((account || "").toLowerCase() === (state.acct || "").toLowerCase()) showJustSent(message);
+});
 
 window.__TAURI__.event.listen("send-finished", (ev) => {
   setTimeout(loadSentIndex, 1500);
@@ -4210,6 +4312,9 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.28.2", ["Replies you send show up in the open conversation right away",
+    "Replies and forwards keep the original message's formatting and pictures",
+    "Long messages and messages with many pictures open faster"]],
   ["0.28.1", ["The blue unread dot now lines up with the middle of the sender's name on Windows fonts, not just near it"]],
   ["0.28.0", ["Browser code fill was removed. Halcyon Mail takes away its browser registration and files by itself; remove the Halcyon Mail Code Fill extension from your browser's extensions page",
     "The blue unread dot lines up with the sender's name at every list density"]],

@@ -264,6 +264,11 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .link-row { display: flex; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .link-row input { flex: 1; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; outline: none; }
 .editor { flex: 1; overflow-y: auto; padding: 16px 18px; outline: none; font-size: 14px; line-height: 1.5; color: var(--text); user-select: text; cursor: text; }
+/* The quoted original keeps its own colours, so it sits on white like in the reader, and stays inside its box. */
+.editor .halcyon-quote { background: #fff; color: #1d1d1f; border-radius: 0 6px 6px 0; padding: 8px 10px 8px 1ex !important; contain: layout paint; overflow-x: auto; }
+.editor .halcyon-quote a { color: #0071e3; }
+.editor .halcyon-quote blockquote { color: #555; }
+.editor .halcyon-quote img { height: auto; }
 .editor blockquote { margin: 0 0 0 .8ex; border-left: 2px solid #c7c7cc; padding-left: 1ex; color: var(--muted); }
 .editor a { color: var(--accent); }
 .editor img { max-width: 100%; }

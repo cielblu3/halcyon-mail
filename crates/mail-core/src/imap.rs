@@ -145,6 +145,11 @@ pub fn safe_filename(name: &str) -> String {
     out
 }
 
+/// Parses a message we already hold (one just sent) into what the reader shows.
+pub fn parse_message(folder: &str, uid: u32, raw: &[u8]) -> Result<MessageDetail> {
+    detail_from_raw(folder, uid, raw)
+}
+
 fn detail_from_raw(folder: &str, uid: u32, raw: &[u8]) -> Result<MessageDetail> {
     let m = MessageParser::default()
         .parse(raw)
@@ -155,7 +160,8 @@ fn detail_from_raw(folder: &str, uid: u32, raw: &[u8]) -> Result<MessageDetail> 
         .html_part(0)
         .filter(|p| p.is_text_html())
         .and_then(|_| m.body_html(0))
-        .map(|h| sanitize_html(&inline_cid_images(&h, &m)));
+        // Pictures go in after cleaning, so megabytes of them don't have to pass through the sanitizer.
+        .map(|h| inline_cid_images(&sanitize_html(&h), &m));
     let attachments = listed_attachments(&m)
         .map(|a| Attachment {
             filename: a.filename,
@@ -411,7 +417,7 @@ pub fn uid_set(uids: &[u32]) -> String {
 /// The <title> (and other head-only text) is dropped, so it does not show up as a stray line above the mail.
 pub fn sanitize_html(html: &str) -> String {
     let mut b = ammonia::Builder::default();
-    b.url_schemes(["http", "https", "mailto", "data", "tel"].into())
+    b.url_schemes(["http", "https", "mailto", "data", "tel", "cid"].into())
         .add_tags(["style", "center", "font", "big", "small", "u", "s", "strike", "hr", "span", "div"])
         .rm_clean_content_tags(["style"])
         .add_clean_content_tags(["title", "noscript", "template"])
@@ -427,29 +433,77 @@ pub fn sanitize_html(html: &str) -> String {
     b.clean(html).to_string()
 }
 
-/// Replaces `cid:` references with data: URLs taken from the message's inline parts,
-/// so embedded pictures (logos, signatures) show up.
+/// Shown where a message points at an embedded picture it doesn't contain.
+const BLANK_IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+/// Replaces `cid:` references in sanitized HTML with data: URLs taken from the message's
+/// inline parts, so embedded pictures (logos, signatures) show up.
 fn inline_cid_images(html: &str, m: &mail_parser::Message<'_>) -> String {
     use base64::Engine;
-    let mut out = html.to_string();
-    for part in m.parts.iter() {
-        let Some(cid) = part.content_id() else { continue };
-        if !part.is_binary() {
-            continue;
-        }
-        let cid = cid.trim_matches(|c| c == '<' || c == '>');
-        let needle = format!("cid:{cid}");
-        if !out.contains(&needle) {
-            continue;
-        }
-        let ctype = part
-            .content_type()
-            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
-            .unwrap_or_else(|| "application/octet-stream".into());
-        let data = base64::engine::general_purpose::STANDARD.encode(part.contents());
-        out = out.replace(&needle, &format!("data:{ctype};base64,{data}"));
+    if !html.contains("cid:") {
+        return html.to_string();
     }
+    let mut parts: HashMap<&str, &mail_parser::MessagePart<'_>> = HashMap::new();
+    for p in m.parts.iter().filter(|p| p.is_binary()) {
+        if let Some(cid) = p.content_id() {
+            parts.entry(cid.trim_matches(|c| c == '<' || c == '>')).or_insert(p);
+        }
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find("cid:") {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        // Only in an attribute value or a CSS url(), never in the text of the message.
+        let is_url = ["=\"", "(", "('", "(\"", "(&quot;"].iter().any(|p| before.ends_with(p));
+        if !is_url {
+            out.push_str("cid:");
+            rest = &tail[4..];
+            continue;
+        }
+        let mut end = tail.find(['"', '\'', ')', '<', '>', ' ']).unwrap_or(tail.len());
+        if let Some(q) = tail[..end].find("&quot;") {
+            end = q;
+        }
+        let id = tail[4..end].replace("&amp;", "&");
+        let part = parts.get(id.as_str()).or_else(|| parts.get(percent_decode(&id).as_str()));
+        match part {
+            Some(p) => {
+                let ctype = p
+                    .content_type()
+                    .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+                    .filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || "/+-.".contains(c)))
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                out.push_str(&format!("data:{ctype};base64,"));
+                base64::engine::general_purpose::STANDARD.encode_string(p.contents(), &mut out);
+            }
+            None => out.push_str(BLANK_IMAGE),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
     out
+}
+
+/// Decodes %XX escapes (some senders write `cid:logo%40mail`).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten().and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl ImapClient {
@@ -1025,5 +1079,27 @@ mod html_tests {
         assert_eq!(super::safe_filename("..\\..\\evil/inv:oice?.pdf"), "inv_oice_.pdf");
         assert_eq!(super::safe_filename("CON.txt"), "attachment CON.txt");
         assert_eq!(super::safe_filename("  "), "attachment");
+    }
+}
+
+#[cfg(test)]
+mod inline_image_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_pictures_become_data_urls() {
+        let raw = "From: a@b.c\r\nMessage-ID: <1@b.c>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=B\r\n\r\n\
+            --B\r\nContent-Type: text/html\r\n\r\n\
+            <p>see cid:img1 here</p><img src=\"cid:img1\"><img src='cid:img10'><img src=\"cid:a%40b\"><img src=\"cid:gone\"><div style=\"background:url('cid:img1')\">x</div>\r\n\
+            --B\r\nContent-Type: image/png\r\nContent-ID: <img1>\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n\
+            --B\r\nContent-Type: image/png\r\nContent-ID: <img10>\r\nContent-Transfer-Encoding: base64\r\n\r\nBBBB\r\n\
+            --B\r\nContent-Type: image/jpeg\r\nContent-ID: <a@b>\r\nContent-Transfer-Encoding: base64\r\n\r\nCCCC\r\n--B--\r\n";
+        let html = parse_message("INBOX", 1, raw.as_bytes()).unwrap().html.unwrap();
+        assert!(html.contains("see cid:img1 here"), "{html}");
+        assert!(html.contains("src=\"data:image/png;base64,AAAA\""), "{html}");
+        assert!(html.contains("src=\"data:image/png;base64,BBBB\""), "{html}");
+        assert!(html.contains("src=\"data:image/jpeg;base64,CCCC\""), "{html}");
+        assert!(html.contains("url('data:image/png;base64,AAAA')"), "{html}");
+        assert!(html.contains(BLANK_IMAGE), "{html}");
     }
 }

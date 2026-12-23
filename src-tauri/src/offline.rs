@@ -169,6 +169,13 @@ pub fn enforce_limit_soon(app: &AppHandle) {
     tauri::async_runtime::spawn_blocking(move || enforce_limit(&r, limit));
 }
 
+/// The UIDs in `uids` whose bodies are not saved on this PC yet.
+pub async fn without_saved(app: &AppHandle, email: &str, folder: &str, uids: Vec<u32>) -> Vec<u32> {
+    if !enabled(app) { return uids; }
+    let Some(d) = dir_for(app, email).await else { return uids };
+    uids.into_iter().filter(|u| !body_path(&d, folder, *u).exists()).collect()
+}
+
 pub async fn load_body(app: &AppHandle, email: &str, folder: &str, uid: u32) -> Option<MessageDetail> {
     if !enabled(app) { return None; }
     read(body_path(&dir_for(app, email).await?, folder, uid))

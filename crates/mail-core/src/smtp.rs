@@ -61,6 +61,10 @@ fn build_inner(account: &Account, msg: &OutgoingMessage, draft: bool) -> Result<
             b = b.message_id(Some(id.clone()));
         }
     }
+    if !draft {
+        // Without our own id, the copy in Sent has none and can't be matched to its conversation.
+        b = b.message_id(Some(new_message_id(email)));
+    }
     let has_html = msg.html.as_deref().is_some_and(|h| !h.trim().is_empty());
     if let Some(cal) = msg.calendar.as_deref().filter(|c| !c.trim().is_empty()) {
         // An invitation answer: plain text plus the calendar part mail apps act on.
@@ -73,13 +77,13 @@ fn build_inner(account: &Account, msg: &OutgoingMessage, draft: bool) -> Result<
     }
     if msg.attachments.is_empty() {
         return Ok(if has_html {
-            b.multipart(MultiPart::alternative_plain_html(msg.body.clone(), wrap_html(msg.html.as_deref().unwrap())))?
+            b.multipart(formatted_body(msg)?)?
         } else {
             b.header(ContentType::TEXT_PLAIN).body(msg.body.clone())?
         });
     }
     let mut mixed = if has_html {
-        MultiPart::mixed().multipart(MultiPart::alternative_plain_html(msg.body.clone(), wrap_html(msg.html.as_deref().unwrap())))
+        MultiPart::mixed().multipart(formatted_body(msg)?)
     } else {
         MultiPart::mixed().singlepart(lettre::message::SinglePart::plain(msg.body.clone()))
     };
@@ -93,6 +97,77 @@ fn build_inner(account: &Account, msg: &OutgoingMessage, draft: bool) -> Result<
         mixed = mixed.singlepart(lettre::message::Attachment::new(crate::imap::safe_filename(&a.filename)).body(bytes, ct));
     }
     Ok(b.multipart(mixed)?)
+}
+
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+/// A unique Message-ID in the sender's own domain (never the computer's name).
+fn new_message_id(from: &str) -> String {
+    let domain = from.rsplit('@').next().unwrap_or("localhost");
+    format!("<{:016x}{:016x}@{domain}>", random_u64(), random_u64())
+}
+
+/// The plain text and HTML versions of the message. Pictures in the HTML travel as embedded
+/// parts, because Gmail, Outlook and others don't show pictures written into the HTML itself.
+fn formatted_body(msg: &OutgoingMessage) -> Result<MultiPart> {
+    use lettre::message::{Attachment, SinglePart};
+    let (html, images) = extract_images(msg.html.as_deref().unwrap_or_default());
+    if images.is_empty() {
+        return Ok(MultiPart::alternative_plain_html(msg.body.clone(), wrap_html(&html)));
+    }
+    let mut related = MultiPart::related().singlepart(SinglePart::html(wrap_html(&html)));
+    for i in images {
+        let ct = ContentType::parse(&i.content_type)?;
+        related = related.singlepart(Attachment::new_inline(i.cid).body(i.data, ct));
+    }
+    Ok(MultiPart::alternative().singlepart(SinglePart::plain(msg.body.clone())).multipart(related))
+}
+
+struct InlineImage {
+    cid: String,
+    content_type: String,
+    data: Vec<u8>,
+}
+
+/// Swaps every `src="data:image/...;base64,..."` for a `cid:` link to an embedded picture.
+fn extract_images(html: &str) -> (String, Vec<InlineImage>) {
+    use base64::Engine;
+    const START: &str = "src=\"data:image/";
+    let mut images: Vec<InlineImage> = Vec::new();
+    let mut known: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let mut out = String::with_capacity(html.len().min(256 * 1024));
+    let mut rest = html;
+    while let Some(at) = rest.find(START) {
+        let url_at = at + "src=\"".len();
+        out.push_str(&rest[..url_at]);
+        let tail = &rest[url_at..];
+        let end = tail.find('"').unwrap_or(tail.len());
+        let url = &tail[..end];
+        rest = &tail[end..];
+        if let Some(cid) = known.get(url) {
+            out.push_str(&format!("cid:{cid}"));
+            continue;
+        }
+        let parsed = url["data:".len()..].split_once(";base64,").and_then(|(ct, b64)| {
+            ContentType::parse(ct).ok()?;
+            let data = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+            Some((ct.to_string(), data))
+        });
+        match parsed {
+            Some((content_type, data)) => {
+                let cid = format!("img{}.{:016x}@halcyon.mail", images.len() + 1, random_u64());
+                out.push_str(&format!("cid:{cid}"));
+                known.insert(url, cid.clone());
+                images.push(InlineImage { cid, content_type, data });
+            }
+            None => out.push_str(url),
+        }
+    }
+    out.push_str(rest);
+    (out, images)
 }
 
 /// Gives outgoing HTML a complete document with a sensible default font.
@@ -197,6 +272,27 @@ mod tests {
         let raw = String::from_utf8(build_draft(&acct, &msg).unwrap().formatted()).unwrap();
         assert!(raw.contains("Message-ID: <draft-1@halcyon>"), "{raw}");
         assert!(build(&acct, &msg).is_err());
+    }
+
+    #[test]
+    fn pictures_travel_as_embedded_parts() {
+        let acct = Account { email: "me@icloud.com".into(), display_name: "Me".into(), ..Default::default() };
+        let html = "<p>Hi</p><img src=\"data:image/png;base64,iVBORw0KGgo=\"><img alt=\"x\" src=\"data:image/png;base64,iVBORw0KGgo=\"><img src=\"https://a.b/c.png\">";
+        let msg = OutgoingMessage {
+            to: vec!["a@example.com".into()], subject: "s".into(), body: "Hi".into(), html: Some(html.into()),
+            references: vec!["<x@y>".into()], ..Default::default()
+        };
+        let raw = build(&acct, &msg).unwrap().formatted();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("multipart/related"), "{text}");
+        assert!(!text.contains("data:image"), "{text}");
+        assert_eq!(text.matches("Content-ID: <img").count(), 1, "{text}");
+        // Reading it back gives the same pictures, no attachments, and an id to thread it by.
+        let d = crate::imap::parse_message("Sent", 1, &raw).unwrap();
+        assert_eq!(d.html.unwrap().matches("data:image/png;base64,iVBORw0KGgo=").count(), 2);
+        assert!(d.attachments.is_empty());
+        assert!(d.message_id.ends_with("@icloud.com>"), "{}", d.message_id);
+        assert_eq!(d.references, vec!["<x@y>".to_string()]);
     }
 
     #[test]

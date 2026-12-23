@@ -726,13 +726,26 @@ async fn list_messages(app: AppHandle, state: State<'_, AppState>, account: Opti
 }
 
 #[tauri::command]
-async fn get_message(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32) -> CmdResult<MessageDetail> {
+async fn get_message(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uid: u32, message_id: Option<String>) -> CmdResult<MessageDetail> {
     let c = client_for(&state, account.as_deref()).await?;
     let email = c.account().email.clone();
+    // A copy saved on this PC opens without waiting for the server. The Message-ID must match,
+    // in case the server ever renumbered the mailbox.
+    if let Some(id) = message_id.as_deref().map(norm_id).filter(|i| !i.is_empty()) {
+        if c.cached_detail(&folder, uid).is_none() {
+            if let Some(d) = offline::load_body(&app, &email, &folder, uid).await {
+                if norm_id(&d.message_id) == id {
+                    return Ok(d);
+                }
+            }
+        }
+    }
     match c.get_message(&folder, uid).await {
         Ok(d) => {
             offline::set_online(&app, true);
-            offline::save_bodies(&app, &email, vec![d.clone()]).await;
+            // Saving to disk must not hold up showing the message.
+            let (handle, copy) = (app.clone(), d.clone());
+            tauri::async_runtime::spawn(async move { offline::save_bodies(&handle, &email, vec![copy]).await });
             Ok(d)
         }
         Err(e) => match offline::load_body(&app, &email, &folder, uid).await {
@@ -994,6 +1007,13 @@ struct SendResult {
     outbox: bool,
 }
 
+/// A message that just went out, for the "message-sent" event.
+#[derive(Serialize, Clone)]
+struct SentMessage {
+    account: String,
+    message: MessageDetail,
+}
+
 /// The Message-ID header of a raw message, without the angle brackets.
 fn raw_message_id(raw: &[u8]) -> Option<String> {
     let head = &raw[..raw.len().min(16 * 1024)];
@@ -1018,6 +1038,10 @@ async fn deliver(app: &AppHandle, c: Arc<ImapClient>, id: String, message: Outgo
         }
         Err(e) => return SendResult { id, error: Some(err(e)), ..Default::default() },
     };
+    // Show it in the open conversation right away; filing it in Sent takes a few more round trips.
+    if let Ok(message) = mail_core::imap::parse_message("", 0, &raw) {
+        let _ = app.emit("message-sent", SentMessage { account: c.account().email.clone(), message });
+    }
     if let Some(days) = message.follow_up_days {
         if let Some(mid) = raw_message_id(&raw) {
             automation::add_follow_up(app, &c.account().email, &mid, &message, days);
@@ -1314,6 +1338,8 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 #[tauri::command]
 async fn prefetch(app: AppHandle, state: State<'_, AppState>, account: Option<String>, folder: String, uids: Vec<u32>) -> CmdResult<usize> {
     let c = client_for(&state, account.as_deref()).await?;
+    // Skip what is already saved on this PC.
+    let uids = offline::without_saved(&app, &c.account().email, &folder, uids).await;
     let n = c.prefetch(&folder, &uids).await.map_err(err)?;
     // Keep what we fetched on disk too, so it can be read offline.
     let bodies: Vec<MessageDetail> = uids.iter().filter_map(|u| c.cached_detail(&folder, *u)).collect();
