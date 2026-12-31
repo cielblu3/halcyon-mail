@@ -335,7 +335,8 @@ let folderPillKey = null;
 function placeFolderPill(instant) {
   const nav = $("folders");
   const active = nav.querySelector(".folder.active");
-  if (!active || !active.offsetHeight) {
+  // In a closed or moving group the row shows its own highlight, which is cut off with it.
+  if (!active || !active.offsetHeight || active.closest(".folder-group.collapsed, .folder-group.moving")) {
     folderPill.remove();
     nav.classList.remove("has-pill");
     folderPillKey = null;

@@ -245,7 +245,16 @@
               <input type="checkbox" class="switch" data-key="mica" /></label>
             <label class="setting"><span>Show the unread count on the taskbar icon</span>
               <input type="checkbox" class="switch" data-key="taskbarBadge" /></label>
-            <div class="setting"><span>New mail</span><span id="push-status" class="status">Arrives instantly (push)</span></div>
+            <label class="setting"><span>New mail<small id="push-status" class="status block">Arrives instantly (push)</small></span>
+              <select data-pref-value="mail_check">
+                <option value="push">Push (instantly)</option>
+                <option value="1">Every minute</option>
+                <option value="5">Every 5 minutes</option>
+                <option value="15">Every 15 minutes</option>
+                <option value="30">Every 30 minutes</option>
+                <option value="60">Every hour</option>
+                <option value="manual">Only when I refresh</option>
+              </select></label>
             <label class="setting"><span>Show Windows notifications for new mail</span>
               <input type="checkbox" class="switch" data-pref="notifications" /></label>
             <label class="setting"><span>Play a sound with new mail notifications</span>
@@ -277,7 +286,7 @@
           <h3>Accounts</h3>
           <div class="group">
             <div id="accounts-list"></div>
-            <div class="setting"><span>Add iCloud, Gmail, Outlook.com, Yahoo, Fastmail or any IMAP account</span>
+            <div class="setting"><span>Add iCloud, Gmail, Outlook, Microsoft 365, Yahoo, Fastmail or any IMAP account</span>
               <button id="btn-add-account" class="btn secondary small-btn" type="button">Add Account…</button></div>
           </div>
           <div id="add-account" class="group hidden">
@@ -286,10 +295,11 @@
               <label class="setting"><span>Email address</span><input id="na-email" type="email" required placeholder="name@example.com" /></label>
               <label class="setting"><span>Your name</span><input id="na-name" type="text" placeholder="Shown to people you email" /></label>
               <label class="setting" id="na-pass-row"><span>App password</span><input id="na-pass" type="password" required /></label>
-              <label class="setting hidden" id="na-client-row"><span>Microsoft app ID</span><input id="na-client" type="text" placeholder="00000000-0000-0000-0000-000000000000" spellcheck="false" /></label>
               <div id="na-servers" class="hidden">
                 <label class="setting"><span>IMAP server</span><span class="pair"><input id="na-imap" type="text" placeholder="imap.example.com" /><input id="na-imap-port" type="number" value="993" /></span></label>
                 <label class="setting"><span>SMTP server</span><span class="pair"><input id="na-smtp" type="text" placeholder="smtp.example.com" /><input id="na-smtp-port" type="number" value="587" /></span></label>
+                <label class="setting"><span>Calendar server (CalDAV)</span><input id="na-caldav" type="text" placeholder="Optional, https://…" spellcheck="false" /></label>
+                <label class="setting"><span>Contacts server (CardDAV)</span><input id="na-carddav" type="text" placeholder="Optional, https://…" spellcheck="false" /></label>
               </div>
               <label class="setting" id="na-login-row"><span>User name (if not the address)</span><input id="na-login" type="text" placeholder="Optional" /></label>
               <div class="setting column"><span id="na-help" class="muted small"></span><span id="na-error" class="error-text"></span></div>
@@ -410,7 +420,7 @@
           <p class="hint">Clearing never changes anything in your mailbox, and your settings and sign-ins are kept. Cleared mail and images download again when you open them.</p>
           <h3>Contacts</h3>
           <div class="group">
-            <div class="setting"><span id="contacts-status">Suggestions come from iCloud Contacts and people you've emailed.</span>
+            <div class="setting"><span id="contacts-status">Suggestions come from your contacts and people you've emailed.</span>
               <button id="btn-refresh-contacts" class="btn secondary small-btn" type="button">Refresh Contacts</button></div>
           </div>
         </section>

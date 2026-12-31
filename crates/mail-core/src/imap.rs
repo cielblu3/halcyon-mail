@@ -262,7 +262,7 @@ pub(crate) async fn connect(account: &Account) -> Result<Session> {
             Ok(s) => Ok(s),
             Err((e, _)) => {
                 crate::oauth::forget(&account.email);
-                Err(anyhow!("Outlook.com refused the sign-in ({e}). Check that IMAP is turned on in Outlook.com settings (Mail › Forwarding and IMAP)."))
+                Err(anyhow!("Microsoft refused the sign-in ({e}). Check that IMAP is turned on in Outlook settings (Mail › Forwarding and IMAP); for a work or school account, ask your IT admin."))
             }
         };
     }

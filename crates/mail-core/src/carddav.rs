@@ -156,7 +156,17 @@ pub async fn one_click_unsubscribe(url: &str) -> Result<()> {
 }
 
 pub(crate) fn service_name(url: &str) -> &'static str {
-    if url.contains("caldav") { "iCloud Calendar" } else { "iCloud Contacts" }
+    let host = parse_url(url).map(|u| u.host).unwrap_or_default();
+    let calendar = url.contains("caldav");
+    match (host.as_str(), calendar) {
+        (h, true) if h.ends_with("icloud.com") => "iCloud Calendar",
+        (h, false) if h.ends_with("icloud.com") => "iCloud Contacts",
+        (h, true) if h.ends_with("yahoo.com") => "Yahoo Calendar",
+        (h, false) if h.ends_with("yahoo.com") => "Yahoo Contacts",
+        (h, true) if h.ends_with("fastmail.com") => "Fastmail Calendar",
+        (h, false) if h.ends_with("fastmail.com") => "Fastmail Contacts",
+        _ => "The calendar and contacts server",
+    }
 }
 
 /// Sends a request, following up to 3 redirects.
@@ -165,7 +175,8 @@ pub(crate) async fn dav(method: &str, url: &str, depth: &str, body: &str, auth: 
     let (url, r) = dav_any(method, url, &headers, body, auth).await?;
     match r.status {
         200..=299 => Ok((url, r.body)),
-        401 | 403 => bail!("{} refused the sign-in (HTTP {}). It uses your Apple ID and app-specific password.", service_name(&url), r.status),
+        401 | 403 => bail!("{} refused the sign-in (HTTP {}). {}", service_name(&url), r.status,
+            if service_name(&url).starts_with("iCloud") { "It uses your Apple ID and app-specific password." } else { "Check that your app password also allows calendars and contacts." }),
         s => bail!("{} answered HTTP {s}", service_name(&url)),
     }
 }
@@ -252,15 +263,19 @@ pub fn parse_vcard(card: &str) -> Vec<Contact> {
 }
 
 pub(crate) fn basic_auth(account: &Account) -> String {
-    base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", account.email, account.password))
+    base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", if account.provider == "icloud" { &account.email } else { account.login_name() }, account.password))
 }
 
 /// Finds the account's address books.
 pub async fn address_books(account: &Account) -> Result<Vec<String>> {
+    if account.uses_oauth() {
+        return Ok(vec![crate::graph::address_book()]);
+    }
+    let root = account.carddav_root().ok_or_else(|| anyhow!("No contacts server is set for {}", account.email))?;
     let auth = basic_auth(account);
     let (url, body) = dav(
         "PROPFIND",
-        ICLOUD_CARDDAV,
+        root,
         "0",
         r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
         &auth,
@@ -269,7 +284,7 @@ pub async fn address_books(account: &Account) -> Result<Vec<String>> {
     let principal = elements(&body, "current-user-principal")
         .first()
         .and_then(|p| elements(p, "href").first().map(|h| unescape(h)))
-        .ok_or_else(|| anyhow!("iCloud Contacts gave no account address"))?;
+        .ok_or_else(|| anyhow!("{} gave no account address", service_name(root)))?;
     let principal = join_url(&url, &principal);
 
     let (url, body) = dav(
@@ -283,7 +298,7 @@ pub async fn address_books(account: &Account) -> Result<Vec<String>> {
     let home = elements(&body, "addressbook-home-set")
         .first()
         .and_then(|p| elements(p, "href").first().map(|h| unescape(h)))
-        .ok_or_else(|| anyhow!("iCloud Contacts gave no address book"))?;
+        .ok_or_else(|| anyhow!("{} gave no address book", service_name(root)))?;
     let home = join_url(&url, &home);
 
     let (url, body) = dav(
@@ -303,6 +318,9 @@ pub async fn address_books(account: &Account) -> Result<Vec<String>> {
 
 /// Downloads every contact card (people only, not groups) with its location and version.
 pub async fn fetch_cards(account: &Account) -> Result<Vec<Card>> {
+    if account.uses_oauth() {
+        return crate::graph::fetch_cards(account).await;
+    }
     let auth = basic_auth(account);
     let mut out: Vec<Card> = Vec::new();
     for book in address_books(account).await? {
@@ -382,13 +400,16 @@ async fn put_card(auth: &str, href: &str, text: &str, cond: &str) -> Result<()> 
     match r.status {
         200..=299 => Ok(()),
         412 => bail!("This contact was changed somewhere else meanwhile. Reopen it and try again."),
-        s => bail!("iCloud Contacts answered HTTP {s}"),
+        s => bail!("{} answered HTTP {s}", service_name(href)),
     }
 }
 
 /// Creates a contact (no `href`) or changes one, keeping the fields the form doesn't show.
 /// Returns the contact's location.
 pub async fn save_card(account: &Account, book: &str, href: Option<&str>, card: &Card) -> Result<String> {
+    if account.uses_oauth() {
+        return crate::graph::save_card(account, href, card).await;
+    }
     let auth = basic_auth(account);
     match href {
         None => {
@@ -403,8 +424,8 @@ pub async fn save_card(account: &Account, book: &str, href: Option<&str>, card: 
             let (_, r) = dav_any("GET", h, "", "", &auth).await?;
             match r.status {
                 200..=299 => {}
-                404 => bail!("This contact was deleted in iCloud meanwhile"),
-                s => bail!("iCloud Contacts answered HTTP {s}"),
+                404 => bail!("This contact was deleted meanwhile"),
+                s => bail!("{} answered HTTP {s}", service_name(h)),
             }
             let cond = r.etag.as_deref().map(|e| format!("If-Match: {e}\r\n")).unwrap_or_default();
             put_card(&auth, h, &vcard::patch(&r.body, card, &rev_now()), &cond).await?;
@@ -414,13 +435,16 @@ pub async fn save_card(account: &Account, book: &str, href: Option<&str>, card: 
 }
 
 pub async fn delete_card(account: &Account, href: &str, etag: &str) -> Result<()> {
+    if account.uses_oauth() {
+        return crate::graph::delete_card(account, href).await;
+    }
     let auth = basic_auth(account);
     let cond = if etag.is_empty() { String::new() } else { format!("If-Match: {etag}\r\n") };
     let (_, r) = dav_any("DELETE", href, &cond, "", &auth).await?;
     match r.status {
         200..=299 | 404 => Ok(()),
         412 => bail!("This contact was changed somewhere else meanwhile. Reopen it and try again."),
-        s => bail!("iCloud Contacts answered HTTP {s}"),
+        s => bail!("{} answered HTTP {s}", service_name(href)),
     }
 }
 

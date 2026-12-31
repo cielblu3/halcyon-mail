@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mail_core::watch::{WatchEvent, watch_inbox};
+use mail_core::watch::{WatchEvent, poll_inbox, watch_inbox};
 use mail_core::{Account, Folder, ImapClient, MessageDetail, MessagePage, OutgoingMessage, secrets, smtp};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -44,6 +44,8 @@ struct Prefs {
     /// Play the Windows mail sound with new-mail notifications.
     notification_sound: bool,
     start_with_windows: bool,
+    /// How new mail is found: "push" (IMAP IDLE), "manual", or the minutes between checks.
+    mail_check: String,
     /// Senders you marked as VIP (lowercase addresses).
     vips: Vec<String>,
     /// Only notify for mail from VIPs.
@@ -69,7 +71,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, vips: vec![], vip_only: false, rules: vec![], offline_cache: true, offline_cache_mb: 500, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new(), welcomed: false }
+        Self { run_in_background: true, show_tray_icon: true, notifications: true, notification_sound: true, start_with_windows: false, mail_check: "push".into(), vips: vec![], vip_only: false, rules: vec![], offline_cache: true, offline_cache_mb: 500, quiet_accounts: vec![], dnd_enabled: false, dnd_start: "22:00".into(), dnd_end: "07:00".into(), last_version: String::new(), welcomed: false }
     }
 }
 
@@ -79,6 +81,8 @@ struct AppState {
     clients: RwLock<Vec<Arc<ImapClient>>>,
     /// IMAP IDLE watchers, by account address.
     watchers: StdMutex<HashMap<String, JoinHandle<()>>>,
+    /// Asks the watchers that aren't on push to check now.
+    check_now: StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     prefs: StdMutex<Prefs>,
     tray: StdMutex<Option<TrayIcon>>,
     /// Last known push status, so a window opened later can show it.
@@ -174,10 +178,12 @@ struct AccountInfo {
     display_name: String,
     provider: String,
     provider_name: String,
+    calendars: bool,
+    contacts: bool,
 }
 
 fn info(a: &Account) -> AccountInfo {
-    AccountInfo { email: a.email.clone(), display_name: a.display_name.clone(), provider: a.provider.clone(), provider_name: a.provider_name().to_string() }
+    AccountInfo { email: a.email.clone(), display_name: a.display_name.clone(), provider: a.provider.clone(), provider_name: a.provider_name().to_string(), calendars: a.has_calendars(), contacts: a.has_contacts() }
 }
 
 #[tauri::command]
@@ -356,18 +362,37 @@ fn set_push_status(app: &AppHandle, status: &str) {
     let _ = app.emit("push-status", status);
 }
 
-/// Starts (or restarts) the IMAP IDLE watcher for one account.
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// Looks for new mail right away in the accounts that aren't on push, so rules run on it too.
+#[tauri::command]
+fn check_mail_now(state: State<'_, AppState>) {
+    state.check_now.lock().unwrap().values().for_each(|n| n.notify_one());
+}
+
+/// Starts (or restarts) the new-mail watcher for one account: IMAP IDLE, or timed or manual checks.
 fn start_watcher(app: &AppHandle, account: Account) {
     let state = app.state::<AppState>();
     let handle = app.clone();
     let email = account.email.clone();
     let key = email.to_lowercase();
+    let mode = state.prefs.lock().unwrap().mail_check.clone();
+    let push = mode != "manual" && mode.parse::<u64>().is_err();
+    let every = mode.parse::<u64>().ok().map(|m| std::time::Duration::from_secs(m.clamp(1, 1440) * 60));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut wakes = state.check_now.lock().unwrap();
+        if push { wakes.remove(&key) } else { wakes.insert(key.clone(), wake.clone()) };
+    }
     let task = tauri::async_runtime::spawn(async move {
-        watch_inbox(account, move |event| match event {
-            WatchEvent::Connected => set_push_status(&handle, "connected"),
+        let on_event = move |event| match event {
+            WatchEvent::Connected if push => set_push_status(&handle, "connected"),
+            WatchEvent::Connected => set_push_status(&handle, &format!("checked:{}", now_ms())),
             WatchEvent::Disconnected(e) => {
-                eprintln!("push connection lost: {e}");
-                set_push_status(&handle, "reconnecting");
+                eprintln!("new-mail check failed: {e}");
+                set_push_status(&handle, if push { "reconnecting" } else { "failed" });
             }
             WatchEvent::Changed => {
                 let _ = handle.emit("inbox-changed", email.clone());
@@ -377,8 +402,8 @@ fn start_watcher(app: &AppHandle, account: Account) {
                 let email2 = email.clone();
                 tauri::async_runtime::spawn(async move { on_new_mail(handle2, email2, msgs).await });
             }
-        })
-        .await
+        };
+        if push { watch_inbox(account, on_event).await } else { poll_inbox(account, every, wake, on_event).await }
     });
     if let Some(old) = state.watchers.lock().unwrap().insert(key, task) {
         old.abort();
@@ -454,6 +479,12 @@ async fn on_new_mail(handle: AppHandle, account: String, msgs: Vec<mail_core::Me
 /// Stops one account's watcher, or all of them.
 fn stop_watcher(app: &AppHandle, email: Option<&str>) {
     let state = app.state::<AppState>();
+    let mut wakes = state.check_now.lock().unwrap();
+    match email {
+        Some(e) => drop(wakes.remove(&e.to_lowercase())),
+        None => wakes.clear(),
+    }
+    drop(wakes);
     let mut w = state.watchers.lock().unwrap();
     match email {
         Some(e) => {
@@ -516,6 +547,8 @@ async fn sign_in(
     smtp_host: Option<String>,
     smtp_port: Option<u16>,
     login: Option<String>,
+    caldav_url: Option<String>,
+    carddav_url: Option<String>,
 ) -> CmdResult<SavedAccount> {
     let email = email.trim().to_string();
     let password: String = password.chars().filter(|c| !c.is_whitespace()).collect();
@@ -536,9 +569,20 @@ async fn sign_in(
         account.smtp_host = smtp_host.filter(|h| !h.trim().is_empty()).ok_or("Enter the SMTP server")?.trim().to_string();
         account.smtp_port = smtp_port.unwrap_or(587);
         account.save_sent = true;
+        account.caldav_url = dav_address(caldav_url)?;
+        account.carddav_url = dav_address(carddav_url)?;
     }
     account.login = login.filter(|l| !l.trim().is_empty());
     add_account(&app, &state, account).await
+}
+
+/// A calendar or contacts server as typed: https only, because the password is sent to it.
+fn dav_address(typed: Option<String>) -> CmdResult<Option<String>> {
+    let Some(t) = typed.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else { return Ok(None) };
+    if t.starts_with("http://") {
+        return Err("The calendar and contacts servers must start with https://".into());
+    }
+    Ok(Some(if t.starts_with("https://") { t } else { format!("https://{t}") }))
 }
 
 /// Checks the sign-in, stores the secret and adds the account to the list.
@@ -548,10 +592,21 @@ async fn add_account(app: &AppHandle, state: &State<'_, AppState>, account: Acco
     client.check_login().await.map_err(err)?;
     secrets::save_password(&email, &account.password).map_err(err)?;
     let mut list = load_accounts(app);
-    list.retain(|a| !a.email.eq_ignore_ascii_case(&email));
-    list.push(Account { password: String::new(), ..account.clone() });
+    let saved = Account { password: String::new(), ..account.clone() };
+    // Signing in again keeps the account's place in the list.
+    match list.iter().position(|a| a.email.eq_ignore_ascii_case(&email)) {
+        Some(i) => list[i] = saved,
+        None => list.push(saved),
+    }
     save_accounts(app, &list)?;
-    state.clients.write().await.push(Arc::new(client));
+    {
+        let client = Arc::new(client);
+        let mut clients = state.clients.write().await;
+        match clients.iter().position(|c| c.account().email.eq_ignore_ascii_case(&email)) {
+            Some(i) => clients[i] = client,
+            None => clients.push(client),
+        }
+    }
     start_watcher(app, account);
     let _ = app.emit("accounts-changed", ());
     Ok(SavedAccount { email, display_name })
@@ -596,14 +651,15 @@ async fn reply_page(mut sock: tokio::net::TcpStream, ok: bool, text: &str) {
 /// Adds an Outlook.com / Hotmail / Live account: opens the Microsoft sign-in page in the
 /// browser and waits (up to 5 minutes) for it to come back to http://localhost:<port>.
 #[tauri::command]
-async fn microsoft_sign_in(app: AppHandle, state: State<'_, AppState>, email: String, display_name: String, client_id: String) -> CmdResult<SavedAccount> {
+async fn microsoft_sign_in(app: AppHandle, state: State<'_, AppState>, email: String, display_name: String, client_id: String, again: Option<bool>) -> CmdResult<SavedAccount> {
     use mail_core::oauth;
     let email = email.trim().to_string();
     let client_id = client_id.trim().to_string();
     if client_id.is_empty() {
         return Err("Enter the Microsoft app (client) ID".into());
     }
-    if state.clients.read().await.iter().any(|c| c.account().email.eq_ignore_ascii_case(&email)) {
+    // "Sign In Again" renews an account that is already here.
+    if again != Some(true) && state.clients.read().await.iter().any(|c| c.account().email.eq_ignore_ascii_case(&email)) {
         return Err(format!("{email} is already added"));
     }
     let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
@@ -657,6 +713,7 @@ async fn microsoft_sign_in(app: AppHandle, state: State<'_, AppState>, email: St
         let _ = w.set_focus();
     }
     let refresh = tokens.refresh.clone().ok_or("Microsoft sent no refresh token")?;
+    oauth::forget(&email);
     oauth::remember(&email, &tokens);
     let display_name = if display_name.trim().is_empty() { email.split('@').next().unwrap_or_default().to_string() } else { display_name.trim().to_string() };
     let mut account = Account::with_preset(&email, &display_name, &refresh, "outlook");
@@ -1146,7 +1203,17 @@ fn set_prefs(app: AppHandle, state: State<'_, AppState>, prefs: Prefs) -> CmdRes
     }
     std::fs::write(config_file(&app, "prefs.json")?, serde_json::to_vec_pretty(&prefs).map_err(err)?).map_err(err)?;
     let limit_changed = state.prefs.lock().unwrap().offline_cache_mb != prefs.offline_cache_mb;
+    let check_changed = state.prefs.lock().unwrap().mail_check != prefs.mail_check;
     *state.prefs.lock().unwrap() = prefs.clone();
+    if check_changed {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let clients = app.state::<AppState>().clients.read().await.clone();
+            for c in clients {
+                start_watcher(&app, c.account().clone());
+            }
+        });
+    }
     if limit_changed {
         offline::enforce_limit_soon(&app);
     }
@@ -1614,6 +1681,7 @@ pub fn run() {
             get_ui_settings,
             set_ui_settings,
             get_push_status,
+            check_mail_now,
             set_unread_count,
             open_link,
             prefetch,

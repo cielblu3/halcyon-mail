@@ -4,6 +4,7 @@
 pub mod account;
 pub mod caldav;
 pub mod carddav;
+pub mod graph;
 pub mod ics;
 pub mod imap;
 pub mod model;

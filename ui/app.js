@@ -123,6 +123,8 @@ const DEFAULT_SETTINGS = {
   taskbarBadge: true,
   mica: true,
   pinned: [],
+  collapsed: [],      // closed accounts and folders in the sidebar (see accountKey, folderKey)
+  accountNames: {},   // address -> the name shown for it instead of the address
 };
 
 let settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem("halcyon.settings") || localStorage.getItem("cirrus.settings") || "{}") };
@@ -158,7 +160,7 @@ function applySettings() {
 darkQuery.addEventListener("change", applySettings);
 
 // Preferences the Rust side owns (tray, background, autostart, notifications).
-let prefs = { notifications: true, notification_sound: true, run_in_background: true, show_tray_icon: true, start_with_windows: false };
+let prefs = { notifications: true, notification_sound: true, run_in_background: true, show_tray_icon: true, start_with_windows: false, mail_check: "push" };
 
 async function loadPrefs() {
   try { prefs = (await invoke("get_prefs")) || prefs; } catch (e) { console.warn(e); }
@@ -305,6 +307,7 @@ async function removeAccount(email) {
   if (!ok) return;
   try { await invoke("sign_out", { account: email }); } catch (e) { toast(String(e)); return; }
   acctStore.delete(email.toLowerCase());
+  forgetAccountLook(email);
   if (!others.length) {
     closeSettings();
     state.pages.clear(); state.details.clear(); state.account = null; state.acct = null; state.accounts = [];
@@ -354,6 +357,85 @@ async function enterApp(saved) {
 
 function unreadIn(page) { return page ? page.messages.filter((m) => !m.seen).length : 0; }
 
+// ---------- accounts and parent folders open and close ----------
+
+const accountKey = (email) => (email || "").toLowerCase();
+const folderKey = (name) => accountKey(state.acct) + "\u0001" + name;
+const isCollapsed = (key) => (settings.collapsed || []).includes(key);
+
+function setCollapsed(key, closed) {
+  if (isCollapsed(key) === closed) return;
+  settings.collapsed = closed ? [...(settings.collapsed || []), key] : settings.collapsed.filter((k) => k !== key);
+  saveSettings();
+}
+
+/** Puts an arrow on a row and returns the group (placed after the row) that it opens and closes. */
+function makeCollapsible(row, key) {
+  const btn = el("button", "twisty");
+  btn.type = "button";
+  btn.tabIndex = -1; // the row itself takes the Left and Right arrow keys
+  btn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
+  btn.addEventListener("click", (ev) => { ev.stopPropagation(); toggleGroup(row); });
+  row.append(btn);
+  row.dataset.group = key;
+  const group = el("div", "folder-group");
+  group.setAttribute("role", "group");
+  group.append(el("div", "folder-group-in"));
+  showCollapsed(row, group, isCollapsed(key));
+  return group;
+}
+
+function showCollapsed(row, group, closed) {
+  row.classList.toggle("is-collapsed", closed);
+  group.classList.toggle("collapsed", closed);
+  row.setAttribute("aria-expanded", String(!closed));
+  const btn = row.querySelector(".twisty");
+  btn.title = closed ? "Expand" : "Collapse";
+  btn.setAttribute("aria-label", btn.title);
+}
+
+function toggleGroup(row) {
+  const group = row.nextElementSibling;
+  const closed = !row.classList.contains("is-collapsed");
+  group.classList.add("moving");
+  showCollapsed(row, group, closed);
+  setCollapsed(row.dataset.group, closed);
+  a11yFolders();
+  // The highlight follows its folder while the rows below slide.
+  const until = performance.now() + 320;
+  const follow = () => {
+    const done = performance.now() >= until;
+    if (done) group.classList.remove("moving");
+    placeFolderPill(true);
+    if (!done) requestAnimationFrame(follow);
+  };
+  follow();
+}
+
+/** The name given to an account, or its address. */
+function accountLabel(email) { return settings.accountNames?.[accountKey(email)] || email; }
+
+async function renameAccount(email) {
+  const name = await askText("Account Name", settings.accountNames?.[accountKey(email)] || "", "Save", email);
+  if (name === null) return;
+  const names = { ...settings.accountNames };
+  if (name && name !== email) names[accountKey(email)] = name;
+  else delete names[accountKey(email)]; // empty: back to the address
+  settings.accountNames = names;
+  saveSettings();
+  renderFolders();
+  renderAccountsSettings();
+}
+
+function forgetAccountLook(email) {
+  const key = accountKey(email);
+  const names = { ...settings.accountNames };
+  delete names[key];
+  settings.accountNames = names;
+  settings.collapsed = (settings.collapsed || []).filter((k) => k !== key && !k.startsWith(key + "\u0001"));
+  saveSettings();
+}
+
 /** Inbox page of an account that isn't the one being viewed (kept for badges and All Inboxes). */
 function otherInbox(email) { return acctStore.get(email.toLowerCase())?.pages.get("INBOX"); }
 
@@ -373,12 +455,26 @@ function renderFolders() {
     nav.append(all);
   }
   for (const a of multi ? state.accounts : [{ email: state.acct }]) {
+    let box = nav;
     if (multi) {
       const head = el("div", "account-head" + (a.email === state.acct ? " current" : ""));
-      head.append(el("span", "acct-dot"), el("span", "name", a.email));
+      head.append(el("span", "acct-dot"), el("span", "name", accountLabel(a.email)));
       head.querySelector(".acct-dot").style.background = accountColor(a.email);
-      head.title = `${a.provider_name || ""} account`;
-      head.addEventListener("click", () => switchAccount(a.email, "INBOX"));
+      head.title = `${a.email}\n${a.provider_name || ""} account`;
+      // The open account's name opens and closes it; another account's name goes to it.
+      head.addEventListener("click", () => {
+        if (a.email === state.acct) return toggleGroup(head);
+        setCollapsed(accountKey(a.email), false);
+        switchAccount(a.email, "INBOX");
+      });
+      head.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showMenu([{ label: "Rename Account…", action: () => renameAccount(a.email) }], ev.clientX, ev.clientY);
+      });
+      // Shown while the account is closed and its Inbox is out of sight.
+      const hidden = unreadIn(a.email === state.acct ? state.pages.get("INBOX") : otherInbox(a.email));
+      if (hidden) head.append(el("span", "badge", String(hidden)));
       if (a.email === state.acct) {
         const add = el("button", "folder-add");
         add.type = "button";
@@ -389,7 +485,9 @@ function renderFolders() {
         add.addEventListener("click", (ev) => { ev.stopPropagation(); newFolder(); });
         head.append(add);
       }
-      nav.append(head);
+      const group = makeCollapsible(head, accountKey(a.email));
+      nav.append(head, group);
+      box = group.firstChild;
     }
     if (a.email !== state.acct) {
       // Other accounts: just their Inbox, with its unread count.
@@ -399,10 +497,10 @@ function renderFolders() {
       const n = unreadIn(otherInbox(a.email));
       if (n) item.append(el("span", "badge", String(n)));
       item.addEventListener("click", () => switchAccount(a.email, "INBOX"));
-      nav.append(item);
+      box.append(item);
       continue;
     }
-    renderAccountFolders(nav);
+    renderAccountFolders(box);
   }
   a11yFolders();
   if (typeof placeFolderPill === "function") placeFolderPill();
@@ -421,7 +519,8 @@ function renderAccountFolders(nav) {
       return pa.length - pb.length;
     });
   const list = [...raw.filter((f) => f.role !== "other"), ...own];
-  for (const f of list) {
+  const parents = []; // the folders around the current one: [{ f, box }]
+  for (const [i, f] of list.entries()) {
     if (!f.selectable && f.role !== "other") continue;
     const item = el("div", "folder" + (f.name === state.folder && !state.view ? " active" : "") + (f.selectable ? "" : " noselect"));
     item.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[f.role] || ICONS.other}</svg>`;
@@ -431,13 +530,21 @@ function renderAccountFolders(nav) {
     const unread = p ? p.messages.filter((m) => !m.seen).length : 0;
     if (unread && f.role === "inbox") item.append(el("span", "badge", String(unread)));
     if (f.selectable) item.dataset.folder = f.name;
-    item.addEventListener("click", () => { if (f.selectable) selectFolder(f.name); });
+    item.addEventListener("click", () => { if (f.selectable) selectFolder(f.name); else if (item.dataset.group) toggleGroup(item); });
     item.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       showMenu(folderMenu(f), ev.clientX, ev.clientY);
     });
-    nav.append(item);
+    while (parents.length && !isInFolder(f.name, parents.at(-1).f)) parents.pop();
+    const box = parents.at(-1)?.box || nav;
+    box.append(item);
+    // Sorted as a tree, so a folder with others inside is followed by one of them.
+    if (f.role === "other" && list[i + 1] && isInFolder(list[i + 1].name, f)) {
+      const group = makeCollapsible(item, folderKey(f.name));
+      box.append(group);
+      parents.push({ f, box: group.firstChild });
+    }
     if (f.role === "inbox") {
       if ((prefs.vips || []).length) nav.append(smartItem("vip", "VIPs", showVips));
       const outbox = state.schedule.sends.filter((x) => x.outbox).length;
@@ -516,6 +623,11 @@ async function renameFolder(f) {
     for (const k of [...state.pages.keys()]) if (isInFolder(k, f)) { state.pages.set(moved(k), state.pages.get(k)); state.pages.delete(k); }
     // Rules that file mail into this folder follow it.
     if ((prefs.rules || []).some((r) => r.folder && isInFolder(r.folder, f))) saveRules(prefs.rules.map((r) => (r.folder ? { ...r, folder: moved(r.folder) } : r)));
+    const old = folderKey(f.name), inOld = (k) => k === old || k.startsWith(old + d);
+    if ((settings.collapsed || []).some(inOld)) {
+      settings.collapsed = settings.collapsed.map((k) => (inOld(k) ? folderKey(to) + k.slice(old.length) : k));
+      saveSettings();
+    }
     const wasHere = isInFolder(state.folder, f);
     if (wasHere) state.folder = moved(state.folder);
     await reloadFolders();
@@ -609,8 +721,11 @@ async function loadFolder(name) {
 
 // ---------- live updates (IMAP IDLE runs in Rust; it tells us when the Inbox changes) ----------
 
+const onPush = () => (prefs.mail_check || "push") === "push";
+
 async function checkMail() {
   if (!state.account) return;
+  if (!onPush()) invoke("check_mail_now").catch(() => {}); // so rules run on what arrived
   await loadFolder("INBOX");
   if (state.folder !== "INBOX") loadFolder(state.folder);
   for (const a of state.accounts) if (a.email !== state.acct) refreshOtherInbox(a.email);
@@ -625,9 +740,10 @@ function reportUnread() {
 
 function showPushStatus(status) {
   const elx = $("push-status");
-  const text = { connected: "Arrives instantly (push is on)", reconnecting: "Reconnecting…", off: "Not connected" }[status] || status;
+  const text = { connected: "Arrives instantly (push is on)", reconnecting: "Reconnecting…", failed: "Could not check for mail", off: "Not connected" }[status]
+    || (status.startsWith("checked:") ? "Last checked at " + new Date(Number(status.slice(8))).toLocaleTimeString([], { timeStyle: "short" }) : status);
   elx.textContent = text;
-  elx.className = "status " + (status === "connected" ? "ok" : status === "reconnecting" ? "warn" : "");
+  elx.className = "status block " + (status === "connected" ? "ok" : status === "reconnecting" || status === "failed" ? "warn" : "");
 }
 
 let refreshTimer = null;
@@ -652,7 +768,7 @@ window.__TAURI__.event.listen("inbox-changed", (ev) => {
 window.__TAURI__.event.listen("push-status", (ev) => showPushStatus(ev.payload));
 
 // Safety net in case the push connection silently stalls.
-setInterval(() => { if (state.account && !document.hidden) checkMail(); }, 15 * 60_000);
+setInterval(() => { if (state.account && !document.hidden && onPush()) checkMail(); }, 15 * 60_000);
 
 // ---------- message list ----------
 
@@ -2497,6 +2613,7 @@ function openSettings() {
     else input.value = v ?? "";
   }
   for (const input of document.querySelectorAll("#settings [data-pref]")) input.checked = !!prefs[input.dataset.pref];
+  for (const input of document.querySelectorAll("#settings [data-pref-value]")) input.value = prefs[input.dataset.prefValue];
   invoke("get_push_status").then(showPushStatus).catch(() => {});
   renderRules();
   renderVipSettings();
@@ -2532,6 +2649,9 @@ for (const input of document.querySelectorAll("#settings [data-key]")) {
   });
 }
 
+for (const input of document.querySelectorAll("#settings [data-pref-value]")) {
+  input.addEventListener("change", () => savePref(input.dataset.prefValue, input.value));
+}
 for (const input of document.querySelectorAll("#settings [data-pref]")) {
   input.addEventListener("change", () => savePref(input.dataset.pref, input.checked));
 }
@@ -3096,7 +3216,7 @@ function senderItems(m) {
   return [
     { label: vip ? "Remove from VIPs" : "Add Sender to VIPs", icon: ICONS.vip, action: () => toggleVip(m.from) },
     { label: "Create Rule for Sender…", icon: '<path d="M4 6h16M4 12h10M4 18h6"/>', action: () => newRuleFrom(m) },
-    ...(state.accounts.some((a) => a.provider === "icloud") ? [{ label: "Add Sender to Contacts", icon: '<circle cx="12" cy="9" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>', action: () => addSenderToContacts(m.from) }] : []),
+    ...(state.accounts.some((a) => a.contacts) ? [{ label: "Add Sender to Contacts", icon: '<circle cx="12" cy="9" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>', action: () => addSenderToContacts(m.from) }] : []),
   ];
 }
 
@@ -3420,7 +3540,7 @@ window.__TAURI__.event.listen("net-status", (ev) => {
   const online = !!ev.payload;
   const was = state.offline;
   setOffline(!online);
-  if (online && was) { toast("Back online"); checkMail(); }
+  if (online && was) { toast("Back online"); if (prefs.mail_check !== "manual") checkMail(); }
 });
 
 function fmtBytes(n) {
@@ -3476,8 +3596,8 @@ function renderContactsStatus() {
   if (!el) return;
   const n = contactsState.icloud.length;
   el.textContent = contactsState.error && !n
-    ? `Couldn't read iCloud Contacts: ${contactsState.error} Suggestions still come from people you've emailed.`
-    : n ? `${n} contact${n === 1 ? "" : "s"} from iCloud, plus people you've emailed.` : "Suggestions come from iCloud Contacts and people you've emailed.";
+    ? `Couldn't read your contacts: ${contactsState.error} Suggestions still come from people you've emailed.`
+    : n ? `${n} contact${n === 1 ? "" : "s"} from your accounts, plus people you've emailed.` : "Suggestions come from your contacts and people you've emailed.";
 }
 
 $("btn-refresh-contacts").addEventListener("click", async (ev) => {
@@ -3485,7 +3605,7 @@ $("btn-refresh-contacts").addEventListener("click", async (ev) => {
   b.disabled = true;
   try {
     const n = await invoke("refresh_contacts");
-    toast(`Loaded ${n} contact${n === 1 ? "" : "s"} from iCloud`);
+    toast(`Loaded ${n} contact${n === 1 ? "" : "s"}`);
   } catch (e) {
     contactsState.error = String(e);
     toast(String(e));
@@ -3677,7 +3797,14 @@ async function loadAccounts() {
   renderFolders();
   renderAccountsSettings();
 }
-window.__TAURI__.event.listen("accounts-changed", () => loadAccounts());
+window.__TAURI__.event.listen("accounts-changed", async () => {
+  await loadAccounts();
+  // Calendar and Contacts read every account again.
+  cal.loadedCalendars = false;
+  people.loaded = people.refreshed = false;
+  if ($("app").dataset.mode === "calendar") loadCalendars().then(loadEvents);
+  else if ($("app").dataset.mode === "contacts") loadCards(false);
+});
 
 // ---------- Settings › Accounts ----------
 
@@ -3685,7 +3812,7 @@ const PROVIDERS = [
   ["icloud", "iCloud", "https://account.apple.com", "Apple ID › Sign-In and Security › App-Specific Passwords"],
   ["gmail", "Gmail", "https://myaccount.google.com/apppasswords", "Google Account › Security › App passwords (needs 2-Step Verification)"],
   ["yahoo", "Yahoo Mail", "https://login.yahoo.com/account/security", "Yahoo Account Security › Generate app password"],
-  ["outlook", "Outlook.com / Hotmail", "", ""],
+  ["outlook", "Outlook / Microsoft 365", "", ""],
   ["fastmail", "Fastmail", "https://app.fastmail.com/settings/security/apps", "Settings › Privacy & Security › App passwords"],
   ["imap", "Other (IMAP)", "", "Use the password or app password your provider gives mail apps"],
 ];
@@ -3699,19 +3826,42 @@ function renderAccountsSettings() {
     const dot = el("span", "acct-dot");
     dot.style.background = accountColor(a.email);
     const text = el("div", "acct-text");
-    text.append(el("div", "acct-email", a.email), el("div", "muted small", `${a.provider_name}${i === 0 ? " · main account" : ""}`));
+    text.append(el("div", "acct-email", accountLabel(a.email)), el("div", "muted small", `${accountLabel(a.email) === a.email ? "" : a.email + " · "}${a.provider_name}${i === 0 ? " · main account" : ""}`));
     const rm = el("button", "btn secondary small-btn", state.accounts.length > 1 ? "Remove" : "Sign Out");
     rm.type = "button";
     rm.addEventListener("click", () => removeAccount(a.email));
-    row.append(dot, text, rm);
+    const name = el("button", "btn secondary small-btn", "Rename");
+    name.type = "button";
+    name.addEventListener("click", () => renameAccount(a.email));
+    row.append(dot, text, name);
+    if (a.provider === "outlook") {
+      const again = el("button", "btn secondary small-btn", "Sign In Again");
+      again.type = "button";
+      again.title = "Renews the Microsoft sign-in, including access to calendars and contacts";
+      again.addEventListener("click", () => signInAgain(a, again));
+      row.append(again);
+    }
+    row.append(rm);
     box.append(row);
   });
 }
 
-// Microsoft app (client) ID for Outlook.com sign-in. Public clients have no secret, so a
-// built-in ID can ship with the app; until then the person enters their own.
-const DEFAULT_MS_CLIENT_ID = "";
-const MS_CLIENT_KEY = "halcyon.msClientId";
+async function signInAgain(a, btn) {
+  btn.disabled = true;
+  btn.textContent = "Waiting for Microsoft…";
+  try {
+    await rawInvoke("microsoft_sign_in", { email: a.email, displayName: a.display_name || "", clientId: MS_CLIENT_ID, again: true });
+    toast(`Signed in to ${accountLabel(a.email)}`);
+    invoke("refresh_contacts", { account: a.email }).catch(() => {});
+  } catch (e) {
+    toast(String(e), 6000);
+  }
+  renderAccountsSettings();
+}
+
+// Microsoft app (client) ID for Outlook.com sign-in. Public clients have no secret, so it
+// ships with the app.
+const MS_CLIENT_ID = "6a7fbbbb-a024-4fa6-a98c-744b47e4fbe0";
 
 function providerHelp() {
   const p = PROVIDERS.find((x) => x[0] === $("na-provider").value) || PROVIDERS[0];
@@ -3720,12 +3870,10 @@ function providerHelp() {
   $("na-pass-row").classList.toggle("hidden", ms);
   $("na-login-row").classList.toggle("hidden", ms);
   $("na-pass").required = !ms;
-  $("na-client-row").classList.toggle("hidden", !ms || (!!DEFAULT_MS_CLIENT_ID && !localStorage.getItem(MS_CLIENT_KEY)));
-  if (ms && !$("na-client").value) $("na-client").value = localStorage.getItem(MS_CLIENT_KEY) || DEFAULT_MS_CLIENT_ID;
   $("na-submit").textContent = ms ? "Sign In with Microsoft" : "Add Account";
   const help = $("na-help");
   if (ms) {
-    help.replaceChildren(el("span", null, "No app password needed: Microsoft's sign-in page opens in your browser. IMAP must be on in Outlook.com › Settings › Mail › Forwarding and IMAP. "));
+    help.replaceChildren(el("span", null, "No app password needed: Microsoft's sign-in page opens in your browser. Works for Outlook.com, Hotmail and work or school accounts. IMAP must be on in Outlook › Settings › Mail › Forwarding and IMAP; for a work or school account, your IT admin may have to allow it. "));
     const a = el("button", "link-btn", "Open Outlook settings");
     a.type = "button";
     a.addEventListener("click", () => openExternal("https://outlook.live.com/mail/0/options/mail/forwarding"));
@@ -3769,8 +3917,8 @@ $("na-form").addEventListener("submit", async (ev) => {
     const saved = ms ? await rawInvoke("microsoft_sign_in", {
       email: $("na-email").value,
       displayName: $("na-name").value || settings.fromName || "",
-      clientId: $("na-client").value.trim(),
-    }).then((r) => { if ($("na-client").value.trim() !== DEFAULT_MS_CLIENT_ID) localStorage.setItem(MS_CLIENT_KEY, $("na-client").value.trim()); return r; })
+      clientId: MS_CLIENT_ID,
+    })
     : await rawInvoke("sign_in", {
       email: $("na-email").value,
       displayName: $("na-name").value || settings.fromName || "",
@@ -3781,6 +3929,8 @@ $("na-form").addEventListener("submit", async (ev) => {
       smtpHost: provider === "imap" ? $("na-smtp").value : null,
       smtpPort: provider === "imap" ? Number($("na-smtp-port").value) || 587 : null,
       login: $("na-login").value || null,
+      caldavUrl: provider === "imap" ? $("na-caldav").value || null : null,
+      carddavUrl: provider === "imap" ? $("na-carddav").value || null : null,
     });
     $("na-pass").value = "";
     $("na-form").reset();
@@ -3817,12 +3967,16 @@ function syncActiveDescendant() {
   else list.removeAttribute("aria-activedescendant");
 }
 
-/** Mailboxes as a list box: one Tab stop, arrow keys move, Enter or Space opens. */
+/** Mailboxes as a tree: one Tab stop, arrow keys move, Left and Right close and open, Enter or Space opens. */
+function shownFolderRows() {
+  return [...$("folders").querySelectorAll(".folder, .account-head")].filter((r) => !r.closest(".folder-group.collapsed"));
+}
+
 function a11yFolders() {
-  const items = [...$("folders").querySelectorAll(".folder, .account-head")];
+  const items = shownFolderRows();
   const active = items.find((i) => i.classList.contains("active")) || items[0];
   for (const it of items) {
-    it.setAttribute("role", "option");
+    it.setAttribute("role", "treeitem");
     it.tabIndex = it === active ? 0 : -1;
     it.setAttribute("aria-selected", String(it.classList.contains("active")));
     const name = it.querySelector(".name")?.textContent || "";
@@ -3832,7 +3986,7 @@ function a11yFolders() {
 }
 
 $("folders").addEventListener("keydown", (ev) => {
-  const items = [...$("folders").querySelectorAll(".folder, .account-head")];
+  const items = shownFolderRows();
   const i = items.indexOf(document.activeElement);
   if (i < 0) return;
   let next = null;
@@ -3840,12 +3994,23 @@ $("folders").addEventListener("keydown", (ev) => {
   else if (ev.key === "ArrowUp") next = items[Math.max(0, i - 1)];
   else if (ev.key === "Home") next = items[0];
   else if (ev.key === "End") next = items.at(-1);
-  else if (ev.key === "Enter" || ev.key === " ") {
+  else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+    const row = items[i], left = ev.key === "ArrowLeft", closed = row.classList.contains("is-collapsed");
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (row.dataset.group && closed !== left) {
+      toggleGroup(row);
+      items.forEach((x) => (x.tabIndex = x === row ? 0 : -1));
+      return;
+    }
+    // Already open or closed: into the group, or out to the row that holds this one.
+    next = left ? row.closest(".folder-group")?.previousElementSibling : row.dataset.group && items[i + 1];
+  } else if (ev.key === "Enter" || ev.key === " ") {
     ev.preventDefault();
     const label = items[i].getAttribute("aria-label");
     items[i].click();
     // The list is rebuilt: keep focus on the same mailbox.
-    requestAnimationFrame(() => [...$("folders").querySelectorAll("[role=option]")].find((x) => x.getAttribute("aria-label") === label)?.focus());
+    requestAnimationFrame(() => [...$("folders").querySelectorAll("[role=treeitem]")].find((x) => x.getAttribute("aria-label") === label)?.focus());
     return;
   }
   if (next) {
@@ -3955,7 +4120,7 @@ document.addEventListener("keydown", (ev) => {
 (function setUpAccessibility() {
   const set = (sel, attrs) => { const e = typeof sel === "string" ? document.querySelector(sel) : sel; if (e) for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); };
   set(".sidebar", { "aria-label": "Mailboxes" });
-  set("#folders", { role: "listbox", "aria-label": "Mailboxes" });
+  set("#folders", { role: "tree", "aria-label": "Mailboxes" });
   set(".list-pane", { "aria-label": "Message list" });
   set("#list", { role: "listbox", "aria-label": "Messages", "aria-multiselectable": "true" });
   set(".reader-pane", { "aria-label": "Reading pane" });
@@ -4178,11 +4343,13 @@ function templates() { return Array.isArray(settings.templates) ? settings.templ
 function saveTemplates(list) { settings.templates = list; saveSettings(); }
 
 /** Asks for a line of text in an in-app dialog. Resolves to the text, or null when cancelled. */
-function askText(title, value = "", okLabel = "Save") {
+/** With a placeholder, the field may be left empty (the placeholder is what then applies). */
+function askText(title, value = "", okLabel = "Save", placeholder = "") {
   return new Promise((resolve) => {
     const dlg = $("ask-text");
     $("ask-text-title").textContent = title;
     $("ask-text-input").value = value;
+    $("ask-text-input").placeholder = placeholder;
     $("ask-text-ok").textContent = okLabel;
     rememberFocus();
     dlg.classList.remove("hidden");
@@ -4194,7 +4361,7 @@ function askText(title, value = "", okLabel = "Save") {
       restoreFocus();
       resolve(v);
     };
-    $("ask-text-form").onsubmit = (ev) => { ev.preventDefault(); const v = $("ask-text-input").value.trim(); if (v) done(v); };
+    $("ask-text-form").onsubmit = (ev) => { ev.preventDefault(); const v = $("ask-text-input").value.trim(); if (v || placeholder) done(v); };
     $("ask-text-cancel").onclick = () => done(null);
     dlg.onkeydown = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); done(null); } };
   });
@@ -4312,6 +4479,13 @@ $("dnd-end").addEventListener("change", () => savePref("dnd_end", $("dnd-end").v
 // ---------- About, What's New and the first-run welcome ----------
 
 const RELEASE_NOTES = [
+  ["0.30.0", ["Calendars and contacts now work with Outlook / Microsoft 365, Yahoo and Fastmail accounts too, not just iCloud",
+    "Other accounts can use any CalDAV and CardDAV server: enter the addresses when you add the account",
+    "Outlook accounts added before this version: choose Sign In Again in Settings › Accounts to allow calendars and contacts"]],
+  ["0.29.0", ["Accounts and folders with other folders inside open and close with an arrow in the sidebar, and stay that way after a restart",
+    "Give an account a name to show instead of its email address: right-click it in the sidebar, or use Settings › Accounts",
+    "Choose how new mail is found: instantly (push), every 1 to 60 minutes, or only when you refresh (Settings › General › New mail)",
+    "Outlook / Microsoft 365 is one choice when you add an account: personal, work and school accounts all sign in the same way, with no Microsoft app ID to enter"]],
   ["0.28.2", ["Replies you send show up in the open conversation right away",
     "Replies and forwards keep the original message's formatting and pictures",
     "Long messages and messages with many pictures open faster"]],

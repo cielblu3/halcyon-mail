@@ -1,11 +1,13 @@
 //! Push mail: keeps a second IMAP connection in IDLE on the Inbox so new mail
 //! shows up within seconds, without polling.
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::Fetch;
 use futures::TryStreamExt;
+use tokio::sync::Notify;
 
 use crate::account::Account;
 use crate::imap::{Session, connect, mark_attachments, summary_from};
@@ -21,6 +23,53 @@ pub enum WatchEvent {
     Connected,
     /// Lost the connection; will retry.
     Disconnected(String),
+}
+
+/// Looks at the Inbox now and then instead of keeping a connection open: every `every`, or only
+/// when `wake` is signalled if that is None. Runs until the task is aborted.
+pub async fn poll_inbox<F>(account: Account, every: Option<Duration>, wake: Arc<Notify>, mut on_event: F)
+where
+    F: FnMut(WatchEvent) + Send,
+{
+    let mut last_uid: Option<u32> = None;
+    // The window reloads its own list when the user asks for new mail, so only a timed
+    // check tells it to.
+    let mut timed = false;
+    loop {
+        let mut wait = every;
+        match check(&account, &mut last_uid, &mut on_event).await {
+            Ok(()) => {
+                if timed {
+                    on_event(WatchEvent::Changed);
+                }
+                on_event(WatchEvent::Connected);
+            }
+            Err(e) => {
+                on_event(WatchEvent::Disconnected(format!("{e:#}")));
+                wait = every.map(|d| d.min(Duration::from_secs(120)));
+            }
+        }
+        timed = tokio::select! {
+            _ = wake.notified() => false,
+            _ = async { match wait { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => true,
+        };
+    }
+}
+
+async fn check<F>(account: &Account, last_uid: &mut Option<u32>, on_event: &mut F) -> Result<()>
+where
+    F: FnMut(WatchEvent) + Send,
+{
+    let mut session = connect(account).await?;
+    let mb = session.select("INBOX").await?;
+    let newest = mb.uid_next.map(|n| n.saturating_sub(1)).unwrap_or(0);
+    match *last_uid {
+        None => *last_uid = Some(newest),
+        Some(prev) if newest > prev => session = report_new(session, last_uid, on_event).await?,
+        _ => {}
+    }
+    let _ = session.logout().await;
+    Ok(())
 }
 
 /// Re-issue IDLE well before servers or NAT routers drop a silent connection.

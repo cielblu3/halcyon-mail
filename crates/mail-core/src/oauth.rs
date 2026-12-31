@@ -17,6 +17,8 @@ use crate::{Account, secrets};
 
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access";
+/// Calendars and contacts live in Microsoft Graph, which needs access tokens of its own.
+pub const GRAPH_SCOPES: &str = "https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite offline_access";
 
 fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -84,7 +86,8 @@ pub fn authorize_url(client_id: &str, redirect: &str, challenge: &str, state: &s
          &code_challenge={challenge}&code_challenge_method=S256&state={state}&login_hint={}&prompt=select_account",
         encode(client_id),
         encode(redirect),
-        encode(SCOPES),
+        // Asked for together, so the person agrees once; tokens are then fetched for each part.
+        encode(&format!("{SCOPES} {}", GRAPH_SCOPES.trim_end_matches(" offline_access"))),
         encode(login_hint)
     )
 }
@@ -129,12 +132,12 @@ pub async fn exchange_code(client_id: &str, code: &str, verifier: &str, redirect
     token_request(&form).await
 }
 
-pub async fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens> {
+pub async fn refresh(client_id: &str, refresh_token: &str, scopes: &str) -> Result<Tokens> {
     let form = format!(
         "client_id={}&grant_type=refresh_token&refresh_token={}&scope={}",
         encode(client_id),
         encode(refresh_token),
-        encode(SCOPES)
+        encode(scopes)
     );
     token_request(&form).await
 }
@@ -143,20 +146,37 @@ static CACHE: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(Non
 
 /// Remembers a fresh access token for an address.
 pub fn remember(email: &str, t: &Tokens) {
+    remember_as(email.to_lowercase(), t);
+}
+
+fn graph_key(email: &str) -> String {
+    format!("{}\0graph", email.to_lowercase())
+}
+
+fn remember_as(key: String, t: &Tokens) {
     let until = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(300).max(60));
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(email.to_lowercase(), (t.access.clone(), until));
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (t.access.clone(), until));
 }
 
 pub fn forget(email: &str) {
     if let Some(m) = CACHE.lock().unwrap().as_mut() {
         m.remove(&email.to_lowercase());
+        m.remove(&graph_key(email));
     }
 }
 
 /// A valid access token for an OAuth account (`account.password` holds the refresh token).
 /// Saves the new refresh token when Microsoft rotates it.
 pub async fn access_token(account: &Account) -> Result<String> {
-    let key = account.email.to_lowercase();
+    token_for(account, account.email.to_lowercase(), SCOPES).await
+}
+
+/// An access token for the account's calendars and contacts.
+pub async fn graph_token(account: &Account) -> Result<String> {
+    token_for(account, graph_key(&account.email), GRAPH_SCOPES).await
+}
+
+async fn token_for(account: &Account, key: String, scopes: &str) -> Result<String> {
     if let Some((tok, until)) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
         if Instant::now() < until {
             return Ok(tok);
@@ -166,13 +186,13 @@ pub async fn access_token(account: &Account) -> Result<String> {
     // The refresh token in the account may be stale if it was rotated: prefer the stored one.
     let stored = secrets::load_password(&account.email).ok().flatten();
     let rt = stored.as_deref().unwrap_or(&account.password);
-    let t = refresh(client_id, rt).await.map_err(|e| anyhow!("{e} Remove the account in Settings › Accounts and sign in again."))?;
+    let t = refresh(client_id, rt, scopes).await.map_err(|e| anyhow!("{e} Open Settings › Accounts and choose Sign In Again."))?;
     if let Some(new_rt) = &t.refresh {
         if new_rt != rt {
             let _ = secrets::save_password(&account.email, new_rt);
         }
     }
-    remember(&account.email, &t);
+    remember_as(key, &t);
     Ok(t.access)
 }
 
@@ -204,7 +224,7 @@ mod tests {
         assert_eq!(query_param("code=M.C1%2Fx&state=abc", "code").as_deref(), Some("M.C1/x"));
         assert_eq!(query_param("error=access_denied&error_description=The+user+said+no", "error_description").as_deref(), Some("The user said no"));
         let u = authorize_url("cid", "http://localhost:5000", "ch", "st", "me@outlook.com");
-        assert!(u.contains("redirect_uri=http%3A%2F%2Flocalhost%3A5000") && u.contains("offline_access") && u.contains("login_hint=me%40outlook.com"));
+        assert!(u.contains("graph.microsoft.com%2FContacts.ReadWrite") && u.contains("redirect_uri=http%3A%2F%2Flocalhost%3A5000") && u.contains("offline_access") && u.contains("login_hint=me%40outlook.com"));
         assert_eq!(xoauth2("me@outlook.com", "T"), "user=me@outlook.com\x01auth=Bearer T\x01\x01");
     }
 }

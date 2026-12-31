@@ -1,4 +1,4 @@
-// Halcyon Mail: Calendar (iCloud, over CalDAV) and meeting invitations in mail.
+// Halcyon Mail: Calendar (every account that has calendars) and meeting invitations in mail.
 // Loaded after app.js and extras.js and shares their globals.
 "use strict";
 
@@ -65,9 +65,11 @@ function calendarOf(e) { return cal.calendars.find((c) => c.href === e.calendar)
 function colorOf(e) { return calendarOf(e)?.color || "#1badf8"; }
 function hiddenCals() { return new Set(settings.hiddenCalendars || []); }
 function visibleCalendars() { const h = hiddenCals(); return cal.calendars.filter((c) => !h.has(c.href)); }
-function writableCalendars() { return cal.calendars; }
+function writableCalendars() { return cal.calendars.filter((c) => !c.read_only); }
+const isOutlook = (email) => state.accounts.find((a) => a.email === email)?.provider === "outlook";
 function defaultCalendar() {
-  return cal.calendars.find((c) => c.href === settings.defaultCalendar) || visibleCalendars()[0] || cal.calendars[0] || null;
+  const can = writableCalendars();
+  return can.find((c) => c.href === settings.defaultCalendar) || visibleCalendars().find((c) => !c.read_only) || can[0] || null;
 }
 
 // ---------- switching between Mail, Calendar and Contacts ----------
@@ -176,6 +178,7 @@ async function loadCalendars() {
   try {
     const r = await rawInvoke("calendar_list");
     cal.calendars = r.calendars || [];
+    cal.listError = r.error || null; // one account's calendars may be missing while others work
     cal.error = r.error || null;
     cal.loadedCalendars = true;
   } catch (e) {
@@ -209,12 +212,12 @@ async function loadEvents() {
     const r = await rawInvoke("calendar_events", { calendars: cals, start: icalUtc(from), end: icalUtc(to) });
     if (seq !== cal.seq) return;
     cal.events = r.events || [];
-    cal.error = r.error || null;
+    cal.error = r.error || cal.listError || null;
   } catch (e) {
     if (seq !== cal.seq) return;
     cal.error = String(e);
   }
-  $("cal-status").textContent = cal.error ? "Couldn't reach iCloud Calendar. Showing saved events." : "";
+  $("cal-status").textContent = cal.error ? (/Sign In Again/.test(cal.error) ? cal.error : "Some calendars couldn't be updated. Showing saved events.") : "";
   $("cal-status").title = cal.error || "";
   renderCalendarBody();
 }
@@ -307,7 +310,7 @@ function renderCalendarBody() {
   if (!cal.calendars.length && cal.loadedCalendars) {
     body.replaceChildren(el("div", "cal-empty", cal.error
       ? "Couldn't load your calendars: " + cal.error
-      : "Calendar works with iCloud accounts. Add one in Settings › Accounts to see its calendars here."));
+      : "None of your accounts has a calendar here yet. iCloud, Outlook / Microsoft 365, Yahoo, Fastmail and CalDAV servers work: add one in Settings › Accounts."));
     return;
   }
   if (cal.view === "month") renderMonth(body); else renderTimeGrid(body, cal.view === "week" ? 7 : 1);
@@ -464,7 +467,7 @@ function renderCalSidebar() {
   for (const c of cal.calendars) { if (!byAcct.has(c.account)) byAcct.set(c.account, []); byAcct.get(c.account).push(c); }
   const hidden = hiddenCals();
   for (const [acct, list] of byAcct) {
-    if (byAcct.size > 1) side.append(el("div", "account-head", acct));
+    if (byAcct.size > 1) side.append(el("div", "account-head", accountLabel(acct)));
     for (const c of list) {
       const row = el("label", "cal-item");
       const box = el("input");
@@ -482,7 +485,7 @@ function renderCalSidebar() {
       side.append(row);
     }
   }
-  if (!cal.calendars.length && cal.loadedCalendars) side.append(el("div", "muted small cal-side-note", "No iCloud calendars."));
+  if (!cal.calendars.length && cal.loadedCalendars) side.append(el("div", "muted small cal-side-note", "No calendars."));
 }
 
 function renderMiniMonth() {
@@ -596,7 +599,9 @@ function switchAllDay(on) {
 }
 
 function openEventEditor(ev, opts = {}) {
-  if (!cal.calendars.length) return toast(cal.error ? "Calendar isn't available: " + cal.error : "Add an iCloud account to use Calendar");
+  if (!cal.calendars.length) return toast(cal.error ? "Calendar isn't available: " + cal.error : "Add an account with a calendar in Settings › Accounts");
+  const fixed = !!ev && !!calendarOf(ev)?.read_only;
+  if (!ev && !writableCalendars().length) return toast("These calendars can only be viewed");
   buildEditor();
   editorState.ev = ev;
   const isNew = !ev;
@@ -605,14 +610,14 @@ function openEventEditor(ev, opts = {}) {
   $("ev-location").value = ev?.location || "";
   $("ev-notes").value = ev?.notes || "";
   const sel = $("ev-cal");
-  sel.replaceChildren(...writableCalendars().map((c) => {
-    const o = el("option", null, cal.calendars.some((x) => x.account !== c.account) ? `${c.name} (${c.account})` : c.name);
+  sel.replaceChildren(...cal.calendars.filter((c) => !c.read_only || c.href === ev?.calendar).map((c) => {
+    const o = el("option", null, cal.calendars.some((x) => x.account !== c.account) ? `${c.name} (${accountLabel(c.account)})` : c.name);
     o.value = c.href;
     return o;
   }));
   sel.value = ev?.calendar || defaultCalendar()?.href || "";
-  // An event can't move to another account's calendar.
-  for (const o of sel.options) o.disabled = !!ev && cal.calendars.find((c) => c.href === o.value)?.account !== calendarOf(ev)?.account;
+  // An event can't move to another account's calendar, and Outlook's can't move at all.
+  for (const o of sel.options) o.disabled = !!ev && o.value !== ev.calendar && (isOutlook(calendarOf(ev)?.account) || cal.calendars.find((c) => c.href === o.value)?.account !== calendarOf(ev)?.account);
   let allDay, s, e;
   if (ev) {
     [s, e] = eventSpan(ev);
@@ -645,7 +650,8 @@ function openEventEditor(ev, opts = {}) {
       guests.length ? "Guests: " + guests.map((g) => `${g.name || g.email} (${word[g.status] || g.status.toLowerCase()})`).join(", ") : "",
     ].filter(Boolean).join(" · ");
   }
-  $("ev-delete").classList.toggle("hidden", isNew);
+  $("ev-delete").classList.toggle("hidden", isNew || fixed);
+  $("ev-save").classList.toggle("hidden", fixed);
   $("ev-delete").textContent = repeating ? "Delete Series" : "Delete";
   $("ev-error").classList.add("hidden");
   rememberFocus();
@@ -708,7 +714,7 @@ async function saveEvent() {
 async function deleteEvent() {
   const ev = editorState.ev;
   if (!ev) return;
-  const body = ev.recurring ? "Every occurrence of this repeating event is removed from iCloud Calendar." : "It's removed from iCloud Calendar on all your devices.";
+  const body = ev.recurring ? "Every occurrence of this repeating event is removed from your calendar on all your devices." : "It's removed from your calendar on all your devices.";
   if (!(await askConfirm(`Delete “${ev.title || "this event"}”?`, body, ev.recurring ? "Delete Series" : "Delete"))) return;
   try {
     await rawInvoke("calendar_delete", { account: calendarOf(ev)?.account, href: ev.href, etag: ev.etag || "" });
@@ -824,7 +830,10 @@ function inviteCard(m) {
 
 async function answerInvite(m, inv, me, partstat, tell, actions, showState) {
   if (!cal.loadedCalendars) await loadCalendars();
-  const target = defaultCalendar();
+  // The calendar of the account the invitation came to, if it has one.
+  const owner = m._acct || state.acct;
+  const usual = defaultCalendar();
+  const target = usual?.account === owner ? usual : writableCalendars().find((c) => c.account === owner) || usual;
   const btns = [...actions.querySelectorAll("button")];
   btns.forEach((b) => (b.disabled = true));
   try {

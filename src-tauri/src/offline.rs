@@ -348,8 +348,8 @@ async fn download_contacts(app: &AppHandle, email: &str) -> CmdResult<usize> {
     let state = app.state::<AppState>();
     let c = client_for(&state, Some(email)).await?;
     let account = c.account().clone();
-    if account.provider != "icloud" {
-        return Ok(0); // CardDAV contacts come from iCloud only
+    if !account.has_contacts() {
+        return Ok(0);
     }
     match carddav::fetch_cards(&account).await {
         Ok(cards) => {
@@ -498,7 +498,7 @@ mod tests {
 pub struct CardsView {
     cards: Vec<Card>,
     error: Option<String>,
-    /// No iCloud account is signed in.
+    /// No account with contacts is signed in.
     unavailable: bool,
 }
 
@@ -506,10 +506,10 @@ fn cards_file(app: &AppHandle, email: &str) -> Option<PathBuf> {
     account_dir(app, email).map(|d| d.join("cards.json"))
 }
 
-/// Every contact of every iCloud account: the saved copy at once, or fresh from iCloud with `refresh`.
+/// Every contact of every account: the saved copy at once, or fresh from the server with `refresh`.
 #[tauri::command]
 pub async fn contact_cards(app: AppHandle, state: State<'_, AppState>, refresh: bool) -> CmdResult<CardsView> {
-    let accounts: Vec<String> = state.clients.read().await.iter().filter(|c| c.account().provider == "icloud").map(|c| c.account().email.clone()).collect();
+    let accounts: Vec<String> = state.clients.read().await.iter().filter(|c| c.account().has_contacts()).map(|c| c.account().email.clone()).collect();
     let mut error = None;
     let mut cards = Vec::new();
     for email in &accounts {
@@ -525,7 +525,7 @@ pub async fn contact_cards(app: AppHandle, state: State<'_, AppState>, refresh: 
     Ok(CardsView { cards, error, unavailable: accounts.is_empty() })
 }
 
-/// Creates or changes a contact in iCloud, then updates the saved copy.
+/// Creates or changes a contact on the server, then updates the saved copy.
 #[tauri::command]
 pub async fn contact_save(app: AppHandle, state: State<'_, AppState>, account: String, book: Option<String>, href: Option<String>, card: Card) -> CmdResult<Card> {
     let c = client_for(&state, Some(&account)).await?;
@@ -536,7 +536,7 @@ pub async fn contact_save(app: AppHandle, state: State<'_, AppState>, account: S
     }
     let book = match book.filter(|b| !b.is_empty()) {
         Some(b) => b,
-        None => carddav::address_books(&a).await.map_err(|e| e.to_string())?.into_iter().next().ok_or("iCloud Contacts has no address book")?,
+        None => carddav::address_books(&a).await.map_err(|e| e.to_string())?.into_iter().next().ok_or("This account has no address book")?,
     };
     let saved_href = carddav::save_card(&a, &book, href.as_deref(), &card).await.map_err(|e| e.to_string())?;
     let mut out = card.clone();

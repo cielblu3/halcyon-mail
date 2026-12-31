@@ -29,6 +29,9 @@ pub struct Account {
     /// Microsoft app (client) ID for accounts that sign in with Microsoft instead of a password.
     /// For those, `password` holds the refresh token.
     pub oauth_client: Option<String>,
+    /// Calendar and contacts servers (https addresses) of a custom account, if it has them.
+    pub caldav_url: Option<String>,
+    pub carddav_url: Option<String>,
 }
 
 impl Default for Account {
@@ -45,6 +48,8 @@ impl Default for Account {
             smtp_port: SMTP_PORT,
             save_sent: true,
             oauth_client: None,
+            caldav_url: None,
+            carddav_url: None,
         }
     }
 }
@@ -64,7 +69,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { provider: "icloud", name: "iCloud", imap: (IMAP_HOST, IMAP_PORT), smtp: (SMTP_HOST, SMTP_PORT), save_sent: true, help: "https://account.apple.com" },
     Preset { provider: "gmail", name: "Gmail", imap: ("imap.gmail.com", 993), smtp: ("smtp.gmail.com", 587), save_sent: false, help: "https://myaccount.google.com/apppasswords" },
     Preset { provider: "yahoo", name: "Yahoo Mail", imap: ("imap.mail.yahoo.com", 993), smtp: ("smtp.mail.yahoo.com", 587), save_sent: true, help: "https://login.yahoo.com/account/security" },
-    Preset { provider: "outlook", name: "Outlook.com", imap: ("outlook.office365.com", 993), smtp: ("smtp-mail.outlook.com", 587), save_sent: false, help: "https://account.microsoft.com" },
+    Preset { provider: "outlook", name: "Outlook / Microsoft 365", imap: ("outlook.office365.com", 993), smtp: ("smtp-mail.outlook.com", 587), save_sent: false, help: "https://account.microsoft.com" },
     Preset { provider: "fastmail", name: "Fastmail", imap: ("imap.fastmail.com", 993), smtp: ("smtp.fastmail.com", 587), save_sent: true, help: "https://app.fastmail.com/settings/security/apps" },
 ];
 
@@ -87,6 +92,8 @@ impl Account {
     /// An account using a provider's preset servers.
     pub fn with_preset(email: &str, display_name: &str, password: &str, provider: &str) -> Account {
         let p = PRESETS.iter().find(|p| p.provider == provider).unwrap_or(&PRESETS[0]);
+        // Work and school addresses (Microsoft 365) send through their own server name.
+        let smtp_host = if p.provider == "outlook" && guess_provider(email) != "outlook" { "smtp.office365.com" } else { p.smtp.0 };
         Account {
             email: email.into(),
             display_name: display_name.into(),
@@ -95,16 +102,46 @@ impl Account {
             login: None,
             imap_host: p.imap.0.into(),
             imap_port: p.imap.1,
-            smtp_host: p.smtp.0.into(),
+            smtp_host: smtp_host.into(),
             smtp_port: p.smtp.1,
             save_sent: p.save_sent,
             oauth_client: None,
+            caldav_url: None,
+            carddav_url: None,
         }
     }
 
     /// Whether this account signs in with Microsoft (OAuth) rather than a password.
     pub fn uses_oauth(&self) -> bool {
         self.provider == "outlook"
+    }
+
+    /// Where this account's calendars are (CalDAV), unless it uses Microsoft Graph.
+    pub fn caldav_root(&self) -> Option<&str> {
+        match self.provider.as_str() {
+            "icloud" => Some(crate::caldav::ICLOUD_CALDAV),
+            "yahoo" => Some("https://caldav.calendar.yahoo.com/"),
+            "fastmail" => Some("https://caldav.fastmail.com/dav/"),
+            _ => self.caldav_url.as_deref().filter(|u| !u.is_empty()),
+        }
+    }
+
+    /// Where this account's contacts are (CardDAV), unless it uses Microsoft Graph.
+    pub fn carddav_root(&self) -> Option<&str> {
+        match self.provider.as_str() {
+            "icloud" => Some(crate::carddav::ICLOUD_CARDDAV),
+            "yahoo" => Some("https://carddav.address.yahoo.com/"),
+            "fastmail" => Some("https://carddav.fastmail.com/dav/"),
+            _ => self.carddav_url.as_deref().filter(|u| !u.is_empty()),
+        }
+    }
+
+    pub fn has_calendars(&self) -> bool {
+        self.uses_oauth() || self.caldav_root().is_some()
+    }
+
+    pub fn has_contacts(&self) -> bool {
+        self.uses_oauth() || self.carddav_root().is_some()
     }
 
     /// The user name to sign in with.
@@ -142,7 +179,9 @@ mod tests {
         assert_eq!(guess_provider("me@custom.example"), "icloud");
         assert_eq!(guess_provider("y@yahoo.co.uk"), "yahoo");
         assert_eq!(guess_provider("z@hotmail.co.uk"), "outlook");
+        assert_eq!(Account::with_preset("z@contoso.com", "Z", "rt", "outlook").smtp_host, "smtp.office365.com");
         let o = Account::with_preset("z@outlook.com", "Z", "rt", "outlook");
+        assert!(o.has_calendars() && o.caldav_root().is_none() && !g.has_calendars() && !g.has_contacts());
         assert!(o.uses_oauth() && !o.save_sent && o.smtp_host == "smtp-mail.outlook.com");
     }
 }

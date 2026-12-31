@@ -1,4 +1,4 @@
-// Halcyon Mail: Contacts (iCloud, over CardDAV): browse, search, add, change and delete.
+// Halcyon Mail: Contacts (every account that has them): browse, search, add, change and delete.
 // Loaded after app.js, extras.js and calendar.js and shares their globals.
 "use strict";
 
@@ -48,7 +48,7 @@ async function loadCards(refresh) {
     people.error = String(e);
   }
   if ($("ct-status")) {
-    $("ct-status").textContent = people.error ? "Couldn't reach iCloud Contacts. Showing saved contacts." : "";
+    $("ct-status").textContent = people.error ? (/Sign In Again/.test(people.error) ? people.error : "Some contacts couldn't be updated. Showing saved contacts.") : "";
     $("ct-status").title = people.error || "";
   }
   if ($("app").dataset.mode === "contacts") renderPeople();
@@ -64,7 +64,7 @@ function buildContactsShell() {
     <div class="ct-list-pane">
       <header class="ct-head">
         <div class="search-box ct-search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="ct-search" type="search" placeholder="Search contacts" aria-label="Search contacts" /></div>
-        <button type="button" class="icon-btn" id="ct-refresh" title="Refresh from iCloud" aria-label="Refresh from iCloud"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
+        <button type="button" class="icon-btn" id="ct-refresh" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
       </header>
       <div id="ct-status" class="muted small ct-status" role="status"></div>
       <div id="ct-list" class="ct-list" role="listbox" aria-label="Contacts" tabindex="0"></div>
@@ -133,15 +133,15 @@ function renderPeopleSide() {
   all.append(el("span", "name", "All Contacts"), el("span", "badge", people.cards.length ? String(people.cards.length) : ""));
   side.append(all);
   const accts = [...new Set(people.cards.map((c) => c.account))];
-  if (accts.length > 1) side.append(el("div", "muted small cal-side-note", "From " + accts.join(", ")));
-  side.append(el("div", "muted small cal-side-note", "Changes sync with iCloud Contacts on your iPhone and Mac."));
+  if (accts.length > 1) side.append(el("div", "muted small cal-side-note", "From " + accts.map(accountLabel).join(", ")));
+  side.append(el("div", "muted small cal-side-note", "Changes sync with your other devices."));
 }
 
 function renderPeopleList() {
   const box = $("ct-list");
   if (!box) return;
   if (people.unavailable) {
-    box.replaceChildren(el("div", "cal-empty", "Contacts works with iCloud accounts. Add one in Settings › Accounts."));
+    box.replaceChildren(el("div", "cal-empty", "None of your accounts has contacts here yet. iCloud, Outlook / Microsoft 365, Yahoo, Fastmail and CardDAV servers work: add one in Settings › Accounts."));
     $("ct-count").textContent = "";
     return;
   }
@@ -253,8 +253,9 @@ function renderCardDetail() {
 // ---------- editing ----------
 
 function newCard() {
-  if (people.unavailable) return toast("Add an iCloud account to use Contacts");
-  const acct = people.cards[0]?.account || state.accounts.find((a) => a.provider === "icloud")?.email || state.acct;
+  if (people.unavailable) return toast("Add an account with contacts in Settings › Accounts");
+  const able = state.accounts.filter((a) => a.contacts).map((a) => a.email);
+  const acct = able.includes(settings.contactsAccount) ? settings.contactsAccount : able.includes(state.acct) ? state.acct : able[0] || state.acct;
   people.editing = { first: "", last: "", company: "", job_title: "", emails: [{ label: "home", value: "" }], phones: [{ label: "mobile", value: "" }], addresses: [], birthday: "", notes: "", account: acct, book: people.cards.find((c) => c.account === acct)?.book || "", href: "" };
   renderCardDetail();
   $("ct-first")?.focus();
@@ -283,6 +284,18 @@ function renderCardEditor(box) {
   const head = el("div", "ct-edit-names");
   head.append(input("ct-first", c.first, "First name"), input("ct-last", c.last, "Last name"), input("ct-company", c.company, "Company"), input("ct-title", c.job_title, "Job title"));
   form.append(el("h2", null, c.href ? "Edit Contact" : "New Contact"), head);
+  const able = state.accounts.filter((a) => a.contacts);
+  if (!c.href && able.length > 1) {
+    const sel = el("select");
+    sel.id = "ct-account";
+    for (const a of able) { const o = el("option", null, accountLabel(a.email)); o.value = a.email; sel.append(o); }
+    sel.value = c.account;
+    const sec = el("div", "ct-edit-sec");
+    const label = el("label", "ct-label", "Account");
+    label.htmlFor = sel.id;
+    sec.append(label, sel);
+    form.append(sec);
+  }
   const section = (kind, key, title, multiline) => {
     const one = { email: "Email", phone: "Phone", address: "Address" }[kind];
     const sec = el("div", "ct-edit-sec");
@@ -358,6 +371,8 @@ function renderCardEditor(box) {
 
 function readEditor() {
   const c = { ...people.editing };
+  const to = $("ct-account")?.value;
+  if (to && to !== c.account) { c.account = to; c.book = people.cards.find((x) => x.account === to)?.book || ""; }
   c.first = $("ct-first").value.trim();
   c.last = $("ct-last").value.trim();
   c.company = $("ct-company").value.trim();
@@ -387,6 +402,7 @@ async function saveCard() {
   try {
     const saved = await rawInvoke("contact_save", { account: c.account, book: c.book || null, href: c.href || null, card: c });
     people.cards = people.cards.filter((x) => x.href !== saved.href).concat([saved]);
+    if (!c.href) { settings.contactsAccount = c.account; saveSettings(); }
     people.editing = null;
     people.selected = saved.href;
     renderPeople();
@@ -400,7 +416,7 @@ async function saveCard() {
 }
 
 async function deleteCard(c) {
-  if (!(await askConfirm(`Delete ${cardName(c)}?`, "The contact is removed from iCloud Contacts on all your devices.", "Delete"))) return;
+  if (!(await askConfirm(`Delete ${cardName(c)}?`, "The contact is removed from your contacts on all your devices.", "Delete"))) return;
   try {
     await rawInvoke("contact_delete", { account: c.account, href: c.href, etag: c.etag || "" });
     const list = filteredCards();

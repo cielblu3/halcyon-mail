@@ -1,4 +1,4 @@
-//! Calendar: iCloud calendars over CalDAV (view, create, change, delete events) and answers
+//! Calendar: calendars of every account that has them, over CalDAV or Microsoft Graph (view, create, change, delete events) and answers
 //! to meeting invitations that arrive by mail. The last events seen are kept on this PC so the
 //! calendar opens instantly and works offline.
 
@@ -23,15 +23,15 @@ pub struct CalendarsView {
     error: Option<String>,
 }
 
-async fn icloud_accounts(state: &State<'_, AppState>) -> Vec<mail_core::Account> {
-    state.clients.read().await.iter().map(|c| c.account().clone()).filter(|a| a.provider == "icloud").collect()
+async fn calendar_accounts(state: &State<'_, AppState>) -> Vec<mail_core::Account> {
+    state.clients.read().await.iter().map(|c| c.account().clone()).filter(|a| a.has_calendars()).collect()
 }
 
 #[tauri::command]
 pub async fn calendar_list(app: AppHandle, state: State<'_, AppState>) -> CmdResult<CalendarsView> {
     let mut calendars = Vec::new();
     let mut error = None;
-    for a in icloud_accounts(&state).await {
+    for a in calendar_accounts(&state).await {
         let file = account_dir(&app, &a.email).map(|d| d.join("calendars.json"));
         match caldav::calendars(&a).await {
             Ok(list) => {
@@ -73,7 +73,7 @@ fn events_file(app: &AppHandle, email: &str) -> Option<std::path::PathBuf> {
 /// Events of these calendars between two UTC times ("20261201T000000Z").
 #[tauri::command]
 pub async fn calendar_events(app: AppHandle, state: State<'_, AppState>, calendars: Vec<Calendar>, start: String, end: String) -> CmdResult<EventsView> {
-    let accounts: HashMap<String, mail_core::Account> = icloud_accounts(&state).await.into_iter().map(|a| (a.email.to_lowercase(), a)).collect();
+    let accounts: HashMap<String, mail_core::Account> = calendar_accounts(&state).await.into_iter().map(|a| (a.email.to_lowercase(), a)).collect();
     let mut tasks = Vec::new();
     for cal in calendars {
         let Some(a) = accounts.get(&cal.account.to_lowercase()).cloned() else { continue };
@@ -135,6 +135,10 @@ pub async fn calendar_save(state: State<'_, AppState>, account: String, calendar
     match href {
         None => caldav::create_event(&a, move_to.as_deref().unwrap_or(&calendar), &input).await.map_err(err),
         Some(h) => {
+            let moving = move_to.as_ref().is_some_and(|m| m.trim_end_matches('/') != calendar.trim_end_matches('/'));
+            if moving && a.uses_oauth() {
+                return Err("Outlook events can't be moved to another calendar from here".into());
+            }
             caldav::update_event(&a, &h, &input).await.map_err(err)?;
             match move_to.filter(|m| m.trim_end_matches('/') != calendar.trim_end_matches('/')) {
                 Some(dest) => caldav::move_event(&a, &h, &dest).await.map_err(err),
@@ -191,7 +195,7 @@ pub async fn invite_respond(state: State<'_, AppState>, account: Option<String>,
         if let Some(cal) = &answer.calendar {
             let owner = client_for(&state, Some(&cal.account)).await?;
             let text = ics::with_my_answer(&answer.ics, std::slice::from_ref(&answer.me), &partstat);
-            match caldav::store_invitation(owner.account(), &cal.href, &ev.uid, &text).await {
+            match caldav::store_invitation(owner.account(), &cal.href, &ev.uid, &partstat, &text).await {
                 Ok(()) => result.stored = true,
                 Err(e) => result.note = Some(e.to_string()),
             }

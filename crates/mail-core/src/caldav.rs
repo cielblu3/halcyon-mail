@@ -20,6 +20,9 @@ pub struct Calendar {
     /// The account it belongs to.
     #[serde(default)]
     pub account: String,
+    /// Can be looked at but not changed (birthdays, holidays, someone else's calendar).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 fn escape_xml(s: &str) -> String {
@@ -31,16 +34,16 @@ fn first_href(xml: &str, prop: &str) -> Option<String> {
 }
 
 /// Finds the account's calendar home (two PROPFINDs: principal, then calendar-home-set).
-async fn home(auth: &str) -> Result<String> {
+async fn home(root: &str, auth: &str) -> Result<String> {
     let (url, body) = dav(
         "PROPFIND",
-        ICLOUD_CALDAV,
+        root,
         "0",
         r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
         auth,
     )
     .await?;
-    let principal = join_url(&url, &first_href(&body, "current-user-principal").ok_or_else(|| anyhow!("iCloud Calendar gave no account address"))?);
+    let principal = join_url(&url, &first_href(&body, "current-user-principal").ok_or_else(|| anyhow!("{} gave no account address", service_name(root)))?);
     let (url, body) = dav(
         "PROPFIND",
         &principal,
@@ -49,7 +52,7 @@ async fn home(auth: &str) -> Result<String> {
         auth,
     )
     .await?;
-    Ok(join_url(&url, &first_href(&body, "calendar-home-set").ok_or_else(|| anyhow!("iCloud Calendar gave no calendars"))?))
+    Ok(join_url(&url, &first_href(&body, "calendar-home-set").ok_or_else(|| anyhow!("{} gave no calendars", service_name(root)))?))
 }
 
 /// Calendars that hold events (not reminders, not the inbox/outbox), from a PROPFIND answer.
@@ -72,14 +75,18 @@ pub fn parse_calendars(base: &str, xml: &str) -> Vec<Calendar> {
             if !(color.len() == 7 && color.starts_with('#')) {
                 color = "#1badf8".into();
             }
-            Some(Calendar { href, name, color, account: String::new() })
+            Some(Calendar { href, name, color, account: String::new(), read_only: false })
         })
         .collect()
 }
 
 pub async fn calendars(account: &Account) -> Result<Vec<Calendar>> {
+    if account.uses_oauth() {
+        return crate::graph::calendars(account).await;
+    }
+    let root = account.caldav_root().ok_or_else(|| anyhow!("No calendar server is set for {}", account.email))?;
     let auth = basic_auth(account);
-    let home = home(&auth).await?;
+    let home = home(root, &auth).await?;
     let (url, body) = dav(
         "PROPFIND",
         &home,
@@ -115,6 +122,9 @@ pub fn parse_event_report(base: &str, calendar: &str, xml: &str) -> Vec<Event> {
 /// Events between two UTC times ("20261201T000000Z"). Repeating events come back as their
 /// single occurrences in that range, already in UTC (the server expands them).
 pub async fn events(account: &Account, calendar: &str, start: &str, end: &str) -> Result<Vec<Event>> {
+    if account.uses_oauth() {
+        return crate::graph::events(account, calendar, start, end).await;
+    }
     let auth = basic_auth(account);
     let q = format!(
         r#"<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data><c:expand start="{start}" end="{end}"/></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{start}" end="{end}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#
@@ -128,7 +138,7 @@ async fn get_raw(auth: &str, href: &str) -> Result<(String, String)> {
     let (_, r) = dav_any("GET", href, "", "", auth).await?;
     match r.status {
         200..=299 => Ok((r.body, r.etag.unwrap_or_default())),
-        404 => bail!("This event was deleted in iCloud meanwhile"),
+        404 => bail!("This event was deleted meanwhile"),
         s => bail!("{} answered HTTP {s}", service_name(href)),
     }
 }
@@ -151,13 +161,16 @@ async fn put(auth: &str, href: &str, ics_text: &str, condition: &str) -> Result<
         200..=299 => Ok(()),
         412 => bail!("This event was changed somewhere else meanwhile. Reopen it and try again."),
         403 | 409 if r.body.contains("uid-conflict") || r.body.contains("no-uid-conflict") => bail!("This event is already in your calendar"),
-        401 | 403 => bail!("iCloud Calendar refused the change (HTTP {}).", r.status),
-        s => bail!("iCloud Calendar answered HTTP {s}"),
+        401 | 403 => bail!("{} refused the change (HTTP {}).", service_name(href), r.status),
+        s => bail!("{} answered HTTP {s}", service_name(href)),
     }
 }
 
 /// Creates an event in `calendar` and returns its href.
 pub async fn create_event(account: &Account, calendar: &str, input: &EventInput) -> Result<String> {
+    if account.uses_oauth() {
+        return crate::graph::create_event(account, calendar, input).await;
+    }
     let auth = basic_auth(account);
     let uid = new_uid();
     let href = format!("{}/{uid}.ics", calendar.trim_end_matches('/'));
@@ -167,6 +180,9 @@ pub async fn create_event(account: &Account, calendar: &str, input: &EventInput)
 
 /// Changes an event, keeping what the form doesn't show (alarms, guests, repeat rules).
 pub async fn update_event(account: &Account, href: &str, input: &EventInput) -> Result<()> {
+    if account.uses_oauth() {
+        return crate::graph::update_event(account, href, input).await;
+    }
     let auth = basic_auth(account);
     let (raw, etag) = get_raw(&auth, href).await?;
     let cond = if etag.is_empty() { String::new() } else { format!("If-Match: {etag}\r\n") };
@@ -175,6 +191,9 @@ pub async fn update_event(account: &Account, href: &str, input: &EventInput) -> 
 
 /// Moves an event to another calendar (copy, then delete the original).
 pub async fn move_event(account: &Account, href: &str, to_calendar: &str) -> Result<String> {
+    if account.uses_oauth() {
+        bail!("Outlook events can't be moved to another calendar from here");
+    }
     let auth = basic_auth(account);
     let (raw, etag) = get_raw(&auth, href).await?;
     let name = href.rsplit('/').next().unwrap_or("event.ics");
@@ -183,7 +202,7 @@ pub async fn move_event(account: &Account, href: &str, to_calendar: &str) -> Res
         return Ok(dest);
     }
     let cond = if etag.is_empty() { String::new() } else { format!("If-Match: {etag}\r\n") };
-    // Delete first: iCloud refuses two copies of the same event (same UID).
+    // Delete first: servers refuse two copies of the same event (same UID).
     delete_raw(&auth, href, &cond).await?;
     if let Err(e) = put(&auth, &dest, &raw, "If-None-Match: *\r\n").await {
         // Put it back where it was.
@@ -198,19 +217,25 @@ async fn delete_raw(auth: &str, href: &str, cond: &str) -> Result<()> {
     match r.status {
         200..=299 | 404 => Ok(()),
         412 => bail!("This event was changed somewhere else meanwhile. Reopen it and try again."),
-        s => bail!("iCloud Calendar answered HTTP {s}"),
+        s => bail!("{} answered HTTP {s}", service_name(href)),
     }
 }
 
 /// Deletes an event (the whole series, for a repeating one).
 pub async fn delete_event(account: &Account, href: &str, etag: &str) -> Result<()> {
+    if account.uses_oauth() {
+        return crate::graph::delete_event(account, href).await;
+    }
     let auth = basic_auth(account);
     let cond = if etag.is_empty() { String::new() } else { format!("If-Match: {etag}\r\n") };
     delete_raw(&auth, href, &cond).await
 }
 
 /// Stores an invitation we answered in `calendar` (replacing an older copy of the same event).
-pub async fn store_invitation(account: &Account, calendar: &str, uid: &str, ics_text: &str) -> Result<()> {
+pub async fn store_invitation(account: &Account, calendar: &str, uid: &str, partstat: &str, ics_text: &str) -> Result<()> {
+    if account.uses_oauth() {
+        return crate::graph::store_invitation(account, calendar, partstat, ics_text).await;
+    }
     let auth = basic_auth(account);
     // Look for the event first: iCloud may have filed it already.
     let q = format!(

@@ -854,3 +854,22 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus-visib
   border-radius: 50%; background: var(--accent);
 }
 .row.selected.unread .top::before { background: #fff; }
+
+/* ---------- 0.29: accounts and folders open and close ---------- */
+.account-head { gap: 4px; }
+.account-head .acct-dot { margin-right: 2px; }
+.account-head .name { flex: 1; min-width: 0; }
+.account-head .badge { display: none; font-weight: 600; color: var(--muted); }
+.account-head.is-collapsed .badge { display: inline; }
+.twisty { flex: none; width: 20px; height: 20px; margin: -2px -4px -2px 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.twisty:hover { background: var(--row-hover); color: var(--text); }
+.folder .twisty svg, .account-head .twisty svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; color: inherit; transform: rotate(90deg); transition: transform .28s cubic-bezier(.2,.8,.2,1); }
+.is-collapsed .twisty svg { transform: none !important; }
+.folder.drop-target .twisty { color: #fff; }
+.folder-group { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .28s cubic-bezier(.2,.8,.2,1); }
+.folder-group.collapsed { grid-template-rows: 0fr; }
+.folder-group-in { min-height: 0; overflow: hidden; transition: opacity .2s ease, visibility 0s; }
+.folder-group.collapsed > .folder-group-in { opacity: 0; visibility: hidden; transition: opacity .2s ease, visibility 0s .28s; }
+/* The open folder is inside a closed one: its parent stands in for it. */
+.is-collapsed:has(+ .folder-group .folder.active) > .name { font-weight: 700; color: var(--text); }
+small.status { font-size: 12px; }
